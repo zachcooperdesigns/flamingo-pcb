@@ -5,10 +5,15 @@
  * the bare `flamingopcb.localhost` lists the live projects. `*.localhost`
  * already resolves to loopback on macOS and in browsers, so no DNS or
  * /etc/hosts setup is needed, and macOS lets a normal user bind port 80.
+ *
+ * Like the board servers it answers this machine only (see listen.ts). On a
+ * port from 1024 up it binds loopback. Port 80 without root can only be bound
+ * on every interface, so there it drops connections from other machines.
  */
 
 import http from 'node:http';
 import net from 'node:net';
+import { listenLocal } from './listen.js';
 import { listServers, registryDir, ROUTER_DOMAIN, type ServerEntry } from './registry.js';
 
 export const ROUTER_PORT = 80;
@@ -104,11 +109,6 @@ export async function startRouter(port = ROUTER_PORT, opts: StartRouterOptions =
     })();
   });
 
-  return new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(port, () => {
-      server.removeListener('error', reject);
-      resolve(server);
-    });
-  });
+  await listenLocal(server, port);
+  return server;
 }

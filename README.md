@@ -2,7 +2,7 @@
 <img width="1776" height="1279" alt="Screenshot 2026-07-19 at 10 11 28 AM" src="https://github.com/user-attachments/assets/cc5a99a7-e894-490a-975a-5c25e4dcca2d" />
 # Flamingo
 
-![version](https://img.shields.io/badge/version-0.1.0-ff5a8c)
+![version](https://img.shields.io/badge/version-0.2.0-ff5a8c)
 
 **Prompt-first PCB CAD for Claude Code.** No schematic step: describe the board
 in plain language and Claude Code drives a custom TypeScript engine over MCP —
@@ -74,6 +74,13 @@ router on port 80 maps `http://<project>.flamingopcb.localhost` to the right por
 (HTTP, the MCP stream and the `/ws` socket). `*.localhost` already resolves to
 this machine, so there's no DNS or `/etc/hosts` setup, and macOS lets a normal
 user bind port 80.
+
+**This machine only.** The server has no login, so `serve` and the router listen
+on loopback (`127.0.0.1` and `::1`) and can't be reached from other devices on
+the network. One exception in how, not in effect: without root, macOS only lets
+port 80 be bound on every interface, so a router on port 80 accepts and at once
+drops any connection that isn't from this machine. To see a board from another
+device, tunnel to it (for example `ssh -L 4242:127.0.0.1:4242 <this-mac>`).
 
 ```bash
 node packages/server/dist/cli.js router install   # once: LaunchAgent, runs at login
@@ -187,6 +194,21 @@ npx tsx packages/server/scripts/e2e-esp32.ts
 
 which builds the reference board above, asserts a DRC-clean export, and
 tracespace-validates every Gerber.
+
+## Versions
+
+Flamingo's version is `version` in the root `package.json`. `flamingo serve`
+prints it (`Flamingo v0.2.0 serving …`) from `VERSION` in
+`packages/server/src/cli.ts`, which is raised with it, as is the badge above.
+
+- **Patch** (0.2.0 → 0.2.1): only fixes and polish. Nothing new to learn.
+- **Minor** (0.2.0 → 0.3.0): something you'd notice as new or different (a tool,
+  a control, a setting, a changed default), and what you had still works.
+  Before 1.0.0 a minor may also break things.
+- **Major**: something you had stops working or must be set up again.
+
+The version is raised in the same pull request as the change, and each release
+gets an entry in [`CHANGELOG.md`](CHANGELOG.md) and a `vX.Y.Z` tag once merged.
 
 ## License
 

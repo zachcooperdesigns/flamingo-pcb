@@ -11,7 +11,8 @@ import { startServer, type StartedServer } from './http.js';
 import { listServers, projectSlug, registerServer, ROUTER_DOMAIN, unregisterServerSync } from './registry.js';
 import { ROUTER_PORT, startRouter } from './router.js';
 
-const VERSION = '0.1.0';
+/** Keep in step with the root package.json (see README, Versions). */
+const VERSION = '0.2.0';
 const DEFAULT_PORT = 4242;
 /** How far past DEFAULT_PORT `serve` looks for a free port when FLAMINGO_PORT isn't set. */
 const PORT_SEARCH = 100;

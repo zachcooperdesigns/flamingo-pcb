@@ -16,7 +16,7 @@
  *    immediately after -- order matters and is guaranteed by zonefill.ts.
  *  - Soldermask openings = pads dilated 0.05mm; vias are TENTED (omitted from
  *    the mask). Mask files carry TF.FilePolarity Negative.
- *  - Paste = SMD pads exactly (no expansion), through-hole pads excluded.
+ *  - Paste = SMD pads exactly (no expansion), through-hole pads excluded unless `pad.paste` (paste-in-hole).
  *  - Silk text is stroked with a local vector font (strokefont.ts); every silk
  *    aperture is floored at the ruleset's minSilkWidth (see buildSilk).
  *  - The profile (.GKO) carries the outer outline plus a closed contour for
@@ -28,10 +28,13 @@ import {
   copperLayersOf,
   padCopperLayers,
   padOutline,
+  silkClearanceRegions,
   padWorld,
   componentTransformPoints,
   componentTransformRotation,
   componentLabelPlacement,
+  componentLabelHidden,
+  componentSilkHidden,
   fillAllZones,
   bufferPolygon,
   isSlot,
@@ -39,6 +42,10 @@ import {
   allHoles,
   capsulePolygon,
   RULESETS,
+  allSilkFills,
+  allSilkLines,
+  allSilkTexts,
+  fillShapes,
 } from '@flamingo/engine';
 import { strokeText } from './strokefont.js';
 import { buildDrills } from './excellon.js';
@@ -259,11 +266,26 @@ function buildCopper(b: Board, filled: Board, layer: LayerId, fileFunction: stri
   const g = new GerberBuilder();
   const cu = copperLayersOf(b);
 
+  // Zone rings, enclosing polygons first. A hole ring is an LPC region that
+  // clears everything drawn before it, so an island nested inside another
+  // polygon's hole must be emitted after that polygon and its holes. Group
+  // each outer (CCW) ring with the hole (CW) rings that follow it, then emit
+  // groups by outer area, descending -- a nested island is always smaller
+  // than the polygon whose hole contains it. Caught on rt-v3.1 2026-10-15:
+  // every GND pour island inside the main pour's holes was wiped (19 GND pads
+  // open) while Flamingo's own render and DRC looked fine.
+  const groups: { area: number; rings: Point[][] }[] = [];
   for (const z of filled.zones) {
-    if (z.layer !== layer || !z.fill || z.fill.length === 0) continue;
-    for (const ring of z.fill) g.region(ring, signedArea(ring) > 0);
-    g.resetDark();
+    if (z.layer !== layer || !z.fill) continue;
+    for (const ring of z.fill) {
+      const a = signedArea(ring);
+      if (a > 0 || groups.length === 0) groups.push({ area: a, rings: [ring] });
+      else groups[groups.length - 1].rings.push(ring);
+    }
   }
+  groups.sort((p, q) => q.area - p.area);
+  for (const gr of groups) for (const ring of gr.rings) g.region(ring, signedArea(ring) > 0);
+  g.resetDark();
 
   for (const t of b.tracks) {
     if (t.layer !== layer) continue;
@@ -330,7 +352,10 @@ function buildPaste(b: Board, side: 'F' | 'B'): string {
   const cu = copperLayersOf(b);
   for (const comp of b.components) {
     for (const pad of comp.footprint.pads) {
-      if (pad.layer === 'through') continue;
+      // Through pads get paste only on their component's side (paste-in-hole).
+      if (pad.layer === 'through' && (!pad.paste || (comp.side === 'top') !== (side === 'F'))) continue;
+      // An SMD pad can opt out (`paste: false`): bare test / pogo pads that must stay flat.
+      if (pad.paste === false) continue;
       if (!padCopperLayers(pad, comp.side, cu).includes(layer)) continue;
       emitPad(g, comp, pad, 0);
     }
@@ -357,10 +382,24 @@ function buildSilk(b: Board, side: 'F' | 'B'): string {
     for (const poly of polys) g.drawPolyline(poly);
   };
 
+  // Silk-group artwork as filled regions, FIRST: a hole is an LPC region
+  // that clears whatever was drawn before it, so emitting fills ahead of all
+  // stroked silk keeps holes from eating text and outlines. Within a fill the
+  // shapes come outermost-first (fillShapes depth order), so an island inside
+  // a hole is drawn dark again after that hole is cleared.
+  for (const f of allSilkFills(b)) {
+    if (f.layer !== silkLayer) continue;
+    for (const shape of fillShapes(f.rings)) {
+      g.region(shape.outer, true);
+      for (const hole of shape.holes) g.region(hole, false);
+    }
+  }
+  g.resetDark();
+
   for (const comp of b.components) {
     if (comp.side !== compSide) continue;
     const mirror = comp.side === 'bottom';
-    for (const item of comp.footprint.silk) {
+    for (const item of componentSilkHidden(comp) ? [] : comp.footprint.silk) {
       switch (item.kind) {
         case 'line': {
           const [s, e] = componentTransformPoints(comp, [item.start, item.end]);
@@ -390,6 +429,7 @@ function buildSilk(b: Board, side: 'F' | 'B'): string {
     }
     // refdes label (upright, adjacent to the component body, pad-avoiding —
     // anchor shared with the SVG/canvas renderers and DRC)
+    if (componentLabelHidden(comp)) continue;
     const lp = componentLabelPlacement(b, comp);
     strokes(strokeText(comp.refdes, lp.at, lp.height, lp.rotation, mirror), 0.15);
   }
@@ -397,17 +437,22 @@ function buildSilk(b: Board, side: 'F' | 'B'): string {
   // Board-level silk text. B.Silk text is mirrored (x -> -x about its anchor,
   // before rotation) like bottom-component text, so it reads correctly on the
   // fabbed board's underside — matching the 3D viewer's B.Silk convention.
-  for (const s of b.silk) {
+  for (const s of allSilkTexts(b)) {
     if (s.layer !== silkLayer) continue;
     strokes(strokeText(s.text, s.at, s.height, s.rotation, side === 'B'), s.height * 0.12);
   }
 
   // Board-level silk lines (mechanical reference outlines) stroked at their width.
-  for (const line of b.silkLines) {
+  for (const line of allSilkLines(b)) {
     if (line.layer !== silkLayer) continue;
     g.select(silkAperture(line.width));
     g.drawSeg({ type: 'line', start: line.start, end: line.end });
   }
+
+  // Clip everything above back from exposed pads and holes (silkclip.ts):
+  // clear-polarity regions, emitted last so they erase any silk under them.
+  for (const ring of silkClearanceRegions(b, silkLayer, RULESETS[b.rules].silkToPad)) g.region(ring, false);
+  g.resetDark();
 
   const fn = side === 'F' ? 'Legend,Top' : 'Legend,Bot';
   return g.assemble(fn, 'Positive');
@@ -470,9 +515,35 @@ function fileStem(name: string): string {
   return name.replace(/[^\w.-]+/g, '_') || 'board';
 }
 
+/**
+ * A countersink cannot be expressed in an Excellon drill file, so a countersunk
+ * hole is drilled plain and this note lists what the board house has to cut by
+ * hand. Null when the board has no countersinks.
+ */
+export function countersinkNote(b: Board): string | null {
+  const holes = b.holes.filter((h) => h.countersink);
+  if (holes.length === 0) return null;
+  const lines = [
+    `COUNTERSINKS: ${holes.length} hole(s) need a countersink. They are NOT in the drill files`,
+    'or Gerbers (those hold the plain through drill only). Give this list to the board house.',
+    'Coordinates in mm, same origin as the Gerbers. Diameter is across the cone at the board face.',
+    '',
+  ];
+  for (const h of holes) {
+    const c = h.countersink!;
+    lines.push(
+      `  X${h.at.x.toFixed(3)} Y${h.at.y.toFixed(3)}  drill ${h.drill}mm ${h.plated ? 'plated' : 'non-plated'}  ` +
+        `countersink ${c.diameter}mm x ${c.angle ?? 90} deg included angle, ${c.side.toUpperCase()} face`,
+    );
+  }
+  return lines.join('\n') + '\n';
+}
+
 /** Render `b` to a complete Gerber X2 + Excellon fileset keyed by filename. */
 export function generateGerbers(b: Board): FabFiles {
-  const filled = fillAllZones(b);
+  // An already-filled board (e.g. from exportFab) is used as-is; only refill
+  // when some zone lacks copper, matching the run_drc/screenshot convention.
+  const filled = b.zones.some((z) => !z.fill) ? fillAllZones(b) : b;
   const name = fileStem(b.name);
   const files = new Map<string, string>();
 
@@ -495,6 +566,9 @@ export function generateGerbers(b: Board): FabFiles {
   const drills = buildDrills(b);
   if (drills.plated) files.set(`${name}-PTH.DRL`, drills.plated);
   if (drills.unplated) files.set(`${name}-NPTH.DRL`, drills.unplated);
+
+  const note = countersinkNote(b);
+  if (note) files.set(`${name}-countersinks.txt`, note);
 
   return { files };
 }

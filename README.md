@@ -2,7 +2,7 @@
 <img width="1776" height="1279" alt="Screenshot 2026-07-19 at 10 11 28 AM" src="https://github.com/user-attachments/assets/cc5a99a7-e894-490a-975a-5c25e4dcca2d" />
 # Flamingo
 
-![version](https://img.shields.io/badge/version-0.2.0-ff5a8c)
+![version](https://img.shields.io/badge/version-0.3.0-ff5a8c)
 
 **Prompt-first PCB CAD for Claude Code.** No schematic step: describe the board
 in plain language and Claude Code drives a custom TypeScript engine over MCP —
@@ -16,8 +16,11 @@ running DRC, and exporting a
 
 ## Features
 
-- **Prompt-first workflow over MCP** — 34 tools cover the whole flow: parts →
+- **Prompt-first workflow over MCP** — 47 tools cover the whole flow: parts →
   placement → nets → routing → DRC → fab export. No schematic step.
+- **Schematic for documentation** — nothing is drawn by hand: `export_schematic`
+  (or Export → Schematic) lays out a readable schematic from the board netlist,
+  with library symbols, wired passives and net labels, as SVG and PNG.
 - **Real parts** — LCSC keyword search plus EasyEDA footprint fetch/parse with
   real pad numbers and geometry, cached locally under `~/.flamingo/parts/`.
 - **Live browser editor** — WebSocket-synced canvas view with selection and
@@ -33,11 +36,12 @@ running DRC, and exporting a
   that necks down only at obstructions, and automatic GND stitching vias for
   orphaned pour islands.
 - **Copper features** — zone pours with filled-copper connectivity, keepouts,
-  mounting holes/slots, and per-net-class track width / clearance / via rules.
+  mounting holes/slots (round holes can be countersunk for flat-head screws),
+  and per-net-class track width / clearance / via rules.
 - **DRC against JLCPCB capabilities** — rulesets picked by layer count:
   clearance, track width, drill/annular/via minimums, copper-to-edge,
-  keepouts, hole-to-hole, courtyard overlap, silk-over-pad, unconnected nets,
-  and outline checks.
+  keepouts, hole-to-hole, countersinks (copper or a courtyard in the cut),
+  courtyard overlap, silk-over-pad, unconnected nets, and outline checks.
 - **Live stock check in DRC** — every placed part is checked against JLCPCB's
   assembly parts library; out-of-stock parts gate export (waivable), low or
   unknown stock is reported as a non-gating advisory.
@@ -127,8 +131,8 @@ prompt → parts → place → connect → route → drc → export
    `move_component` to lay out footprints (mm, y-up).
 3. **connect** — `connect_pins` builds nets from `REFDES.PAD` pin refs;
    `create_net_class` / `assign_net_class` set track/via/clearance rules.
-4. **features** — `add_zone` (copper pours), `add_mounting_hole`, `add_silk_text`,
-   `add_keepout`.
+4. **features** — `add_zone` (copper pours), `add_mounting_hole` (round, slot,
+   or countersunk), `add_silk_text`, `add_keepout`.
 5. **route** — `autoroute` runs Freerouting for bulk routing; `add_track` /
    `add_via` place surgical fixes by hand; `get_ratsnest` / `unroute` help
    iterate.
@@ -147,18 +151,18 @@ doing.
 
 ## MCP tools
 
-34 tools are served at `http://flamingopcb.localhost:4242/mcp`:
+47 tools are served at `http://flamingopcb.localhost:4242/mcp`:
 
 | Group | Tools |
 | --- | --- |
-| **Board / project** | `new_board`, `open_board`, `save_board`, `get_board_state`, `describe_connections` |
+| **Board / project** | `new_board`, `open_board`, `import_board`, `save_board`, `get_board_state`, `describe_connections` |
 | **Parts** | `parts_search`, `parts_get`, `datasheet_get` |
-| **Placement** | `place_component`, `move_component`, `remove_component` |
+| **Placement** | `place_component`, `move_component`, `remove_component`, `set_component_label`, `set_component_silk`, `set_component_model`, `set_cpl_rotation`, `set_pad_paste` |
 | **Connectivity** | `connect_pins`, `disconnect_pins`, `create_net_class`, `assign_net_class` |
-| **Board features** | `set_board_outline`, `add_zone`, `add_keepout`, `add_mounting_hole`, `add_silk_text`, `add_silk_line`, `remove_item` |
+| **Board features** | `set_board_outline`, `set_board_thickness`, `set_board_mask`, `add_zone`, `add_keepout`, `add_mounting_hole`, `add_silk_text`, `add_silk_line`, `add_silk_graphic`, `edit_silk_group`, `group_silk`, `ungroup_silk`, `remove_item` |
 | **Routing / analysis** | `add_track`, `add_via`, `get_ratsnest`, `autoroute`, `unroute`, `widen_tracks`, `run_drc` |
 | **History** | `undo`, `redo` |
-| **Output** | `export_fab`, `export_step`, `screenshot` |
+| **Output** | `export_fab`, `export_step`, `export_schematic`, `screenshot` |
 
 ## Architecture
 
@@ -198,11 +202,12 @@ tracespace-validates every Gerber.
 ## Versions
 
 Flamingo's version is `version` in the root `package.json`. `flamingo serve`
-prints it (`Flamingo v0.2.0 serving …`) from `VERSION` in
-`packages/server/src/cli.ts`, which is raised with it, as is the badge above.
+prints it (`Flamingo v0.3.0 serving …`) from `packages/server/package.json`,
+which is raised with it, as is the badge above. The Mac app
+(`packages/desktop`) and the UI package carry upstream's own numbers.
 
-- **Patch** (0.2.0 → 0.2.1): only fixes and polish. Nothing new to learn.
-- **Minor** (0.2.0 → 0.3.0): something you'd notice as new or different (a tool,
+- **Patch** (0.3.0 → 0.3.1): only fixes and polish. Nothing new to learn.
+- **Minor** (0.3.0 → 0.4.0): something you'd notice as new or different (a tool,
   a control, a setting, a changed default), and what you had still works.
   Before 1.0.0 a minor may also break things.
 - **Major**: something you had stops working or must be set up again.
@@ -212,3 +217,5 @@ gets an entry in [`CHANGELOG.md`](CHANGELOG.md) and a `vX.Y.Z` tag once merged.
 
 ## License
 
+
+MIT — see [LICENSE](LICENSE).

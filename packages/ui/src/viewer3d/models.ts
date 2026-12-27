@@ -76,10 +76,12 @@ export function parseInlineObj(text: string): { materials: Map<string, THREE.Mat
     }
     if (cur) {
       // Inside a material block: consume Kd (diffuse). Ka/Ks/d are ignored
-      // (d is stored inverted upstream, so opacity would be wrong).
+      // (d is stored inverted upstream, so opacity would be wrong). Kd is a
+      // display colour (sRGB), as the STEP export writes it: read as linear
+      // light it drew every part too pale (a black IC came out mid-grey).
       if (t.startsWith('Kd ')) {
         const [r, g, b] = t.slice(3).trim().split(/\s+/).map(Number);
-        if ([r, g, b].every(Number.isFinite)) cur.mat.color.setRGB(r, g, b);
+        if ([r, g, b].every(Number.isFinite)) cur.mat.color.setRGB(r, g, b, THREE.SRGBColorSpace);
       }
       continue; // strip all in-block lines
     }
@@ -173,12 +175,24 @@ export function createModelManager(): ModelManager {
   // the objUrl so they share the geometry cache with part models.
   let accessories: Record<string, ModelEntry[]> = {};
   let manifestState: 'idle' | 'loading' | 'ready' | 'absent' = 'idle';
+  let manifestKey = ''; // component set (refdes:lcsc) the manifest was fetched for
   const geomCache = new Map<string, THREE.Object3D>(); // uuid -> parsed OBJ (prototype)
   const loading = new Set<string>();
   let disposed = false;
 
-  function ensureManifest(onLoaded: () => void): void {
-    if (manifestState !== 'idle') return;
+  // The manifest maps refdes -> model, so it goes stale when a component's
+  // LCSC part changes under the same refdes (or parts are added/removed).
+  // Key it by the board's component set and refetch on mismatch.
+  function componentKey(board: Board): string {
+    return board.components
+      .map((c) => `${c.refdes}:${c.lcsc}:${c.model ? JSON.stringify(c.model) : ''}`)
+      .sort()
+      .join('|');
+  }
+
+  function ensureManifest(key: string, onLoaded: () => void): void {
+    if (manifestState === 'loading' || manifestState === 'absent') return;
+    if (manifestState === 'ready' && key === manifestKey) return;
     manifestState = 'loading';
     void (async () => {
       try {
@@ -195,6 +209,7 @@ export function createModelManager(): ModelManager {
             list.map((a) => ({ ...a, uuid: a.objUrl })),
           ]),
         );
+        manifestKey = key;
         manifestState = 'ready';
         if (!disposed) onLoaded();
       } catch {
@@ -226,7 +241,7 @@ export function createModelManager(): ModelManager {
 
   function build(board: Board, onLoaded: () => void): THREE.Group {
     const root = new THREE.Group();
-    ensureManifest(onLoaded);
+    ensureManifest(componentKey(board), onLoaded);
 
     for (const comp of board.components) {
       const entry = manifest?.[comp.refdes];

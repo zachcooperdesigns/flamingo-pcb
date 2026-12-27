@@ -26,6 +26,7 @@ import type {
   PathSeg,
   Point,
   RatLine,
+  SilkGroup,
   SilkItem,
   Track,
 } from '@flamingo/engine';
@@ -41,11 +42,18 @@ import {
   allHoles,
   capsulePolygon,
   componentLabelPlacement,
+  componentLabelHidden,
+  componentSilkHidden,
   labelFontMm,
   padLabelLayout,
   netIslands,
   padNetMap,
+  silkGroupWorld,
+  silkClearanceUnion,
+  DEFAULT_SILK_TO_PAD,
+  RULESETS,
 } from '@flamingo/engine';
+import { groupHandleGeometry, HANDLE_PX, ROTATE_RADIUS_PX } from './silk-handles.js';
 import type { NetIsland } from '@flamingo/engine';
 import type { AppState, ViewTransform } from './state.js';
 import { DIMS_KEY, LABEL_NETS_KEY, LABEL_PADS_KEY, RATSNEST_KEY, SILK_KEY, ZONES_KEY } from './state.js';
@@ -101,6 +109,10 @@ const HOVER_COLOR = '#ffffffcc';
 // as one color everywhere.
 const SELECTION_COLOR = '#4da6ff';
 const BACKGROUND = '#1a1a1a';
+// Hidden copper layers drawn as a faint neutral underlay ('ghost' mode), so a
+// layer on its own keeps its surroundings without reading as real copper.
+const GHOST_COLOR = '#B4B4B4';
+const GHOST_ALPHA = 0.22;
 // Label overlay colors -- kept in sync by hand with PAD_LABEL_COLOR /
 // NET_LABEL_COLOR in packages/engine/src/render.ts (the SVG renderer).
 const PAD_LABEL_COLOR = '#22D3EE';
@@ -145,7 +157,7 @@ function pathPolygon(ctx: CanvasRenderingContext2D, view: ViewTransform, pts: Po
 function fillPolygon(ctx: CanvasRenderingContext2D, view: ViewTransform, pts: Point[], color: string, alpha = 1): void {
   if (pts.length < 3) return;
   ctx.save();
-  ctx.globalAlpha = alpha;
+  ctx.globalAlpha *= alpha;
   ctx.fillStyle = color;
   pathPolygon(ctx, view, pts);
   ctx.fill();
@@ -270,6 +282,81 @@ function drawSilkText(
   ctx.restore();
 }
 
+/**
+ * Draw a silk group's artwork: filled shapes (even-odd, so holes stay open),
+ * stroked lines and text. Shared by the board render and the select tool's
+ * drag ghost, so the preview is exactly what gets committed.
+ */
+export function drawSilkGroup(
+  ctx: CanvasRenderingContext2D,
+  view: ViewTransform,
+  g: SilkGroup,
+  color: string,
+  alpha = 1,
+): void {
+  const w = silkGroupWorld(g);
+  ctx.save();
+  ctx.globalAlpha *= alpha;
+  ctx.fillStyle = color;
+  for (const f of w.fills) {
+    ctx.beginPath();
+    for (const ring of f.rings) {
+      ring.forEach((p, i) => {
+        const sp = worldToScreen(view, p);
+        if (i === 0) ctx.moveTo(sp.x, sp.y);
+        else ctx.lineTo(sp.x, sp.y);
+      });
+      ctx.closePath();
+    }
+    ctx.fill('evenodd');
+  }
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = color;
+  for (const l of w.lines) {
+    const a = worldToScreen(view, l.start);
+    const b = worldToScreen(view, l.end);
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.lineWidth = Math.max(l.width * view.scale, 0.6);
+    ctx.stroke();
+  }
+  ctx.restore();
+  ctx.save();
+  ctx.globalAlpha *= alpha;
+  for (const t of w.texts) drawSilkText(ctx, view, t.at, t.rotation, t.text, t.height, color, g.layer === 'B.Silk');
+  ctx.restore();
+}
+
+/** Selection frame for a silk group: rotated bounding box, corner squares, rotate knob. */
+export function drawSilkGroupFrame(ctx: CanvasRenderingContext2D, view: ViewTransform, g: SilkGroup, color: string): void {
+  const geo = groupHandleGeometry(g, view.scale);
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1;
+  ctx.setLineDash([4, 3]);
+  pathPolygon(ctx, view, geo.corners);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  const a = worldToScreen(view, geo.topMid);
+  const r = worldToScreen(view, geo.rotate);
+  ctx.beginPath();
+  ctx.moveTo(a.x, a.y);
+  ctx.lineTo(r.x, r.y);
+  ctx.stroke();
+  ctx.fillStyle = '#14161a';
+  for (const c of geo.corners) {
+    const sp = worldToScreen(view, c);
+    ctx.fillRect(sp.x - HANDLE_PX, sp.y - HANDLE_PX, HANDLE_PX * 2, HANDLE_PX * 2);
+    ctx.strokeRect(sp.x - HANDLE_PX, sp.y - HANDLE_PX, HANDLE_PX * 2, HANDLE_PX * 2);
+  }
+  ctx.beginPath();
+  ctx.arc(r.x, r.y, ROTATE_RADIUS_PX, 0, 2 * Math.PI);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}
+
 const DIMENSION_COLOR = '#E8E8E8';
 const DIM_ARROW_MM = 1.1;
 const DIM_EXT_OVERSHOOT_MM = 0.7;
@@ -361,6 +448,23 @@ export function drawDimension(
   ctx.textBaseline = 'middle';
   ctx.fillText(`${len.toFixed(2)}`, 0, 0);
   ctx.restore();
+}
+
+/** Restrict drawing to everywhere EXCEPT the silk clearance around pads/holes (even-odd clip). */
+function clipOutSilkClearance(ctx: CanvasRenderingContext2D, view: ViewTransform, board: Board, layer: 'F.Silk' | 'B.Silk'): void {
+  const regions = silkClearanceUnion(board, layer, RULESETS[board.rules]?.silkToPad ?? DEFAULT_SILK_TO_PAD);
+  if (!regions.length) return;
+  ctx.beginPath();
+  ctx.rect(-1e5, -1e5, 2e5, 2e5);
+  for (const ring of regions.flat()) {
+    ring.forEach((p, i) => {
+      const q = worldToScreen(view, p);
+      if (i === 0) ctx.moveTo(q.x, q.y);
+      else ctx.lineTo(q.x, q.y);
+    });
+    ctx.closePath();
+  }
+  ctx.clip('evenodd');
 }
 
 function silkColorFor(side: 'top' | 'bottom'): string {
@@ -481,6 +585,81 @@ function resolvePin(b: Board, ref: string): { comp: ComponentInst; pad: Pad } | 
 }
 
 /**
+ * One copper layer's zones, tracks and SMD pads in `color`. Pours composite
+ * through an offscreen layer at 0.55 of the current globalAlpha, so a ghosted
+ * layer (drawn under a reduced alpha) stays proportionally faint.
+ */
+function drawCopperLayer(
+  ctx: CanvasRenderingContext2D,
+  board: Board,
+  view: ViewTransform,
+  cu: LayerId[],
+  layer: LayerId,
+  color: string,
+  zonesVisible: boolean,
+): void {
+  const filledZones = zonesVisible
+    ? board.zones.filter((z) => z.layer === layer && z.fill && z.fill.length > 0)
+    : [];
+  if (zonesVisible) {
+    for (const z of board.zones) {
+      if (z.layer !== layer) continue;
+      if (!z.fill || z.fill.length === 0) fillPolygon(ctx, view, z.polygon, color, 0.25);
+    }
+  }
+
+  const pourNets = new Set(filledZones.map((z) => z.net));
+  if (filledZones.length > 0) {
+    // Pour + its same-net tracks are drawn at full alpha on an offscreen
+    // layer, then composited onto the board once at 0.55 — overlaps tint
+    // uniformly, so a GND trace over the GND pour reads as one copper
+    // region instead of a brighter line on translucent copper. The rings
+    // fill as a single even-odd path so hole rings knock out rather than
+    // double-paint (mirrors the SVG renderer's <g opacity> group).
+    const off = pourLayerCtx(ctx.canvas.width, ctx.canvas.height);
+    off.setTransform(ctx.getTransform());
+    off.fillStyle = color;
+    off.beginPath();
+    for (const z of filledZones) {
+      for (const ring of z.fill!) {
+        ring.forEach((p, i) => {
+          const s = worldToScreen(view, p);
+          if (i === 0) off.moveTo(s.x, s.y);
+          else off.lineTo(s.x, s.y);
+        });
+        off.closePath();
+      }
+    }
+    off.fill('evenodd');
+    for (const t of board.tracks) {
+      if (t.layer !== layer || !pourNets.has(t.net)) continue;
+      strokeTrack(off, view, t, color);
+    }
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha *= 0.55;
+    ctx.drawImage(off.canvas, 0, 0);
+    ctx.restore();
+  }
+
+  for (const t of board.tracks) {
+    if (t.layer !== layer) continue;
+    if (pourNets.has(t.net)) continue; // already composited with the pour above
+    strokeTrack(ctx, view, t, color);
+  }
+
+  if (layer === 'F.Cu' || layer === 'B.Cu') {
+    for (const c of board.components) {
+      for (const pad of c.footprint.pads) {
+        if (pad.layer === 'through') continue;
+        if (!padCopperLayers(pad, c.side, cu).includes(layer)) continue;
+        fillPolygon(ctx, view, padOutline(c, pad), color);
+      }
+    }
+  }
+}
+
+/**
  * Pure full-frame redraw. Render order (bottom-up, per task-9 brief):
  * B.Cu zones/tracks/pads -> inner -> F.Cu zones/tracks/pads -> through-pads
  * + vias + holes -> silk -> outline -> keepouts -> ratsnest -> hover halo ->
@@ -499,76 +678,32 @@ export function draw(board: Board, state: AppState, ctx: CanvasRenderingContext2
   // ---- copper layers, far side first so the near side composites on top ----
   // Front view: draw B.Cu..F.Cu (F.Cu near, on top). Back view: draw F.Cu..B.Cu
   // so B.Cu reads as the near layer, matching the physically flipped board.
+  // Hidden layers are ghosted underneath first (grey, faint) unless the
+  // viewer chose to hide them outright.
   const cu = copperLayersOf(board);
   const layerOrder = view.flipped ? cu.slice() : cu.slice().reverse();
+  const zonesVisible = vis[ZONES_KEY] !== false;
+  if (state.hiddenCopper === 'ghost') {
+    ctx.save();
+    ctx.globalAlpha = GHOST_ALPHA;
+    for (const layer of layerOrder) {
+      if (vis[layer] !== false) continue;
+      drawCopperLayer(ctx, board, view, cu, layer, GHOST_COLOR, zonesVisible);
+    }
+    ctx.restore();
+  }
   for (const layer of layerOrder) {
     if (vis[layer] === false) continue;
-    const color = COPPER_COLOR[layer]!;
-
-    const zonesVisible = vis[ZONES_KEY] !== false;
-    const filledZones = zonesVisible
-      ? board.zones.filter((z) => z.layer === layer && z.fill && z.fill.length > 0)
-      : [];
-    if (zonesVisible) {
-      for (const z of board.zones) {
-        if (z.layer !== layer) continue;
-        if (!z.fill || z.fill.length === 0) fillPolygon(ctx, view, z.polygon, color, 0.25);
-      }
-    }
-
-    const pourNets = new Set(filledZones.map((z) => z.net));
-    if (filledZones.length > 0) {
-      // Pour + its same-net tracks are drawn at full alpha on an offscreen
-      // layer, then composited onto the board once at 0.55 — overlaps tint
-      // uniformly, so a GND trace over the GND pour reads as one copper
-      // region instead of a brighter line on translucent copper. The rings
-      // fill as a single even-odd path so hole rings knock out rather than
-      // double-paint (mirrors the SVG renderer's <g opacity> group).
-      const off = pourLayerCtx(ctx.canvas.width, ctx.canvas.height);
-      off.setTransform(ctx.getTransform());
-      off.fillStyle = color;
-      off.beginPath();
-      for (const z of filledZones) {
-        for (const ring of z.fill!) {
-          ring.forEach((p, i) => {
-            const s = worldToScreen(view, p);
-            if (i === 0) off.moveTo(s.x, s.y);
-            else off.lineTo(s.x, s.y);
-          });
-          off.closePath();
-        }
-      }
-      off.fill('evenodd');
-      for (const t of board.tracks) {
-        if (t.layer !== layer || !pourNets.has(t.net)) continue;
-        strokeTrack(off, view, t, color);
-      }
-      ctx.save();
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.globalAlpha = 0.55;
-      ctx.drawImage(off.canvas, 0, 0);
-      ctx.restore();
-    }
-
-    for (const t of board.tracks) {
-      if (t.layer !== layer) continue;
-      if (pourNets.has(t.net)) continue; // already composited with the pour above
-      strokeTrack(ctx, view, t, color);
-    }
-
-    if (layer === 'F.Cu' || layer === 'B.Cu') {
-      for (const c of board.components) {
-        for (const pad of c.footprint.pads) {
-          if (pad.layer === 'through') continue;
-          if (!padCopperLayers(pad, c.side, cu).includes(layer)) continue;
-          fillPolygon(ctx, view, padOutline(c, pad), color);
-        }
-      }
-    }
+    drawCopperLayer(ctx, board, view, cu, layer, COPPER_COLOR[layer]!, zonesVisible);
   }
 
   // ---- through-hole pads + vias + mounting holes ----
+  // They sit on every copper layer, so they show while any copper layer does.
+  // Unplated holes are drilled outlines, not copper, and always show.
+  const shownCopper = cu.filter((l) => vis[l] !== false);
+  const anyCopper = shownCopper.length > 0;
   for (const c of board.components) {
+    if (!anyCopper) break;
     for (const pad of c.footprint.pads) {
       if (pad.layer !== 'through') continue;
       fillPolygon(ctx, view, padOutline(c, pad), THROUGH_PAD_COLOR);
@@ -578,24 +713,33 @@ export function draw(board: Board, state: AppState, ctx: CanvasRenderingContext2
       }
     }
   }
-  for (const v of board.vias) {
+  for (const v of anyCopper ? board.vias : []) {
     fillCircle(ctx, view, v.at, v.diameter / 2, THROUGH_PAD_COLOR);
     fillCircle(ctx, view, v.at, v.drill / 2, HOLE_COLOR);
   }
   for (const h of allHoles(board)) {
     if (isSlot(h)) {
       const { start, end } = holeSlotCenterline(h);
-      if (h.plated) {
+      if (h.plated && anyCopper) {
         fillPolygon(ctx, view, capsulePolygon(start, end, h.padDiameter / 2), THROUGH_PAD_COLOR);
         fillPolygon(ctx, view, capsulePolygon(start, end, h.drill / 2), HOLE_COLOR);
       } else {
         strokePolygon(ctx, view, capsulePolygon(start, end, h.drill / 2), EDGE_COLOR, 0.1);
       }
-    } else if (h.plated) {
+    } else if (h.plated && anyCopper) {
       fillCircle(ctx, view, h.at, h.padDiameter / 2, THROUGH_PAD_COLOR);
       fillCircle(ctx, view, h.at, h.drill / 2, HOLE_COLOR);
     } else {
       strokeCircle(ctx, view, h.at, h.drill / 2, EDGE_COLOR, 0.1);
+    }
+    // Countersink: a dashed circle in the colour of the face it is cut into
+    // (same as engine render.ts), shown with that face's copper layer.
+    const csLayer: LayerId = h.countersink?.side === 'top' ? 'F.Cu' : 'B.Cu';
+    if (h.countersink && vis[csLayer] !== false) {
+      ctx.save();
+      ctx.setLineDash([0.4 * view.scale, 0.25 * view.scale]);
+      strokeCircle(ctx, view, h.at, h.countersink.diameter / 2, COPPER_COLOR[csLayer]!, 0.1);
+      ctx.restore();
     }
   }
 
@@ -606,18 +750,26 @@ export function draw(board: Board, state: AppState, ctx: CanvasRenderingContext2
     const silkSides: ('bottom' | 'top')[] = view.flipped ? ['top', 'bottom'] : ['bottom', 'top'];
     for (const side of silkSides) {
       const color = silkColorFor(side);
+      // Clip this side's silk back from exposed pads/holes, exactly as the
+      // Gerber legend does (engine silkclip.ts).
+      ctx.save();
+      clipOutSilkClearance(ctx, view, board, side === 'top' ? 'F.Silk' : 'B.Silk');
       for (const c of board.components) {
         if (c.side !== side) continue;
-        for (const item of c.footprint.silk) drawFootprintSilkItem(ctx, view, c, item, color);
+        if (!componentSilkHidden(c)) for (const item of c.footprint.silk) drawFootprintSilkItem(ctx, view, c, item, color);
         // refdes label: adjacent to the component body (below/right/left/
         // above, pad-avoiding) — anchor from the shared engine helper. Mirrors
         // with its side just like footprint silk text.
+        if (componentLabelHidden(c)) continue;
         drawSilkText(ctx, view, componentLabelPlacement(board, c).at, 0, c.refdes, REFDES_HEIGHT_MM, color, c.side === 'bottom');
       }
       const silkLayer = side === 'top' ? 'F.Silk' : 'B.Silk';
       for (const s of board.silk) {
         if (s.layer !== silkLayer) continue;
         drawSilkText(ctx, view, s.at, s.rotation, s.text, s.height, color, s.layer === 'B.Silk');
+      }
+      for (const g of board.silkGroups ?? []) {
+        if (g.layer === silkLayer) drawSilkGroup(ctx, view, g, color);
       }
       for (const line of board.silkLines) {
         if (line.layer !== silkLayer) continue;
@@ -631,6 +783,7 @@ export function draw(board: Board, state: AppState, ctx: CanvasRenderingContext2
         ctx.lineWidth = Math.max(line.width * view.scale, 0.6);
         ctx.stroke();
       }
+      ctx.restore();
     }
   }
 
@@ -760,6 +913,26 @@ export function draw(board: Board, state: AppState, ctx: CanvasRenderingContext2
   } else if (sel && sel.kind === 'silk') {
     const s = board.silk.find((x) => x.id === sel.id);
     if (s) strokeCircle(ctx, view, s.at, Math.max(s.height, 1) + 0.3, SELECTION_COLOR, 0.1);
+  } else if (sel && sel.kind === 'silkLine') {
+    const l = board.silkLines.find((x) => x.id === sel.id);
+    if (l) strokePolygon(ctx, view, capsulePolygon(l.start, l.end, l.width / 2 + 0.12), SELECTION_COLOR, 0.08);
+  } else if (sel && sel.kind === 'silkGroup') {
+    const g = (board.silkGroups ?? []).find((x) => x.id === sel.id);
+    if (g) drawSilkGroupFrame(ctx, view, g, SELECTION_COLOR);
+  }
+  // Silk multi-selection (shift-click / marquee): outline every member.
+  for (const id of state.silkSelection ?? []) {
+    const s = board.silk.find((x) => x.id === id);
+    if (s) strokeCircle(ctx, view, s.at, Math.max(s.height, 1) + 0.3, SELECTION_COLOR, 0.1);
+    const l = board.silkLines.find((x) => x.id === id);
+    if (l) strokePolygon(ctx, view, capsulePolygon(l.start, l.end, l.width / 2 + 0.12), SELECTION_COLOR, 0.08);
+    const g = (board.silkGroups ?? []).find((x) => x.id === id);
+    if (g) {
+      ctx.save();
+      ctx.setLineDash([4, 3]);
+      strokePolygon(ctx, view, groupHandleGeometry(g, view.scale).corners, SELECTION_COLOR, 0);
+      ctx.restore();
+    }
   }
 
   // ---- label overlays (pad numbers + net names) ----
@@ -771,6 +944,8 @@ export function draw(board: Board, state: AppState, ctx: CanvasRenderingContext2
     ctx.textBaseline = 'middle';
     for (const c of board.components) {
       for (const pad of c.footprint.pads) {
+        // Label only pads whose copper is on a shown layer.
+        if (!padCopperLayers(pad, c.side, cu).some((l) => vis[l] !== false)) continue;
         const [center] = componentTransformPoints(c, [pad.at]);
         const fontMm = labelFontMm(pad);
         if (showPadLabels) {

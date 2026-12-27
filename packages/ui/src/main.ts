@@ -6,20 +6,21 @@
  */
 
 import './style.css';
-import type { Board, Op, Point } from '@flamingo/engine';
-import { boardBBox, padOutline, ratsnest } from '@flamingo/engine';
+import type { Board, Op, Point, SilkGroup } from '@flamingo/engine';
+import { boardBBox, padOutline, ratsnest, svgToSilk } from '@flamingo/engine';
 import { store, type AppState } from './state.js';
 import { prepareBoard } from './board-prep.js';
 import { attachViewControls, centerOn, fitToBoard, flipView, screenToWorld } from './view.js';
 import { createRenderer } from './renderer.js';
-import { initPanels } from './panels.js';
+import { downloadBlob, initPanels } from './panels.js';
+import { createExportModal } from './export-modal.js';
 import { connectWs, type RouteStatus } from './ws.js';
 import { showToast } from './toast.js';
 import { hitTest } from './hit-test.js';
 import { createToolManager } from './tools/manager.js';
 import { snapPoint } from './tools/overlay-utils.js';
 import type { PointerEvt, ToolCtx } from './tools/tool.js';
-import { VERSION } from './version.js';
+import { version as VERSION } from '../package.json';
 import { createViewer3D } from './viewer3d/viewer.js';
 
 // Stamp the build version into the status bar (see index.html #status-version).
@@ -33,11 +34,67 @@ const viewportEl = document.getElementById('viewport') as HTMLElement;
 // Live sync -- set up first so `ctx.sendOp` exists before tools are created.
 // ---------------------------------------------------------------------------
 
-function onBoard(rawBoard: Board): void {
+/** Silk-group count before an SVG import was sent; the next board with more groups selects the new one. */
+let pendingImportGroupCount: number | null = null;
+
+/**
+ * Import SVG source as a silk group. Placed centred on `at` (default: the
+ * board centre), 10 mm tall but never more than 60% of the board's smaller
+ * side, so it lands visible and grabbable; resize it with the handles.
+ */
+function importSvgText(text: string, fileName: string, layer: 'F.Silk' | 'B.Silk', at?: Point): void {
+  const board = store.get().board;
+  if (!board) return;
+  const bb = boardBBox(board);
+  const span = Math.min(bb.maxX - bb.minX, bb.maxY - bb.minY);
+  const height = Number.isFinite(span) && span > 0 ? Math.min(10, span * 0.6) : 10;
+  let art: ReturnType<typeof svgToSilk>;
+  try {
+    art = svgToSilk(text, { height });
+  } catch (err) {
+    showToast(`SVG import failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    return;
+  }
+  const centre = at ?? { x: (bb.minX + bb.maxX) / 2, y: (bb.minY + bb.maxY) / 2 };
+  const group: Omit<SilkGroup, 'id'> = {
+    name: fileName.replace(/\.svg$/i, '') || 'Graphic',
+    layer,
+    at: { x: Math.round(centre.x * 100) / 100, y: Math.round(centre.y * 100) / 100 },
+    rotation: 0,
+    scale: 1,
+    fills: art.fills,
+    lines: art.lines,
+    texts: [],
+  };
+  pendingImportGroupCount = (board.silkGroups ?? []).length;
+  wsApi.sendOp({ op: 'addSilkGroup', group });
+  for (const w of art.warnings) showToast(w, 'info');
+}
+
+function pickSvg(layer: 'F.Silk' | 'B.Silk'): void {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.svg,image/svg+xml';
+  input.addEventListener('change', () => {
+    const file = input.files?.[0];
+    if (file) void file.text().then((t) => importSvgText(t, file.name, layer));
+  });
+  input.click();
+}
+
+function onBoard(rawBoard: Board, file?: string): void {
+  document.title = file ? `${file} — Flamingo` : 'Flamingo';
   const board = prepareBoard(rawBoard);
   const state = store.get();
   const ratsnestLines = ratsnest(board);
   const patch: Partial<AppState> = { board, ratsnestLines };
+  // Select a just-imported SVG graphic so its handles show straight away.
+  const groups = board.silkGroups ?? [];
+  if (pendingImportGroupCount !== null && groups.length > pendingImportGroupCount) {
+    patch.selection = { kind: 'silkGroup', id: groups[groups.length - 1]!.id };
+    patch.silkSelection = [];
+    pendingImportGroupCount = null;
+  }
   if (!state.hasFitOnce) {
     const rect = canvas.getBoundingClientRect();
     const bbox = boardBBox(board);
@@ -172,6 +229,7 @@ function boardOpened(): void {
 const panels = initPanels(
   {
     layerList: document.getElementById('layer-list')!,
+    overlayList: document.getElementById('overlay-list')!,
     netList: document.getElementById('net-list')!,
     boardInfo: document.getElementById('board-info')!,
     sideBadge: document.getElementById('side-badge')!,
@@ -190,11 +248,6 @@ const panels = initPanels(
     ripAllBtn: document.getElementById('ripall-btn') as HTMLButtonElement,
     exportFabBtn: document.getElementById('exportfab-btn') as HTMLButtonElement,
     exportFabStatus: document.getElementById('exportfab-status')!,
-    exportStepBtn: document.getElementById('v3d-step-btn') as HTMLButtonElement,
-    exportStepDetailBtn: document.getElementById('v3d-step-detail-btn') as HTMLButtonElement,
-    exportStepBar: document.getElementById('v3d-step-bar')!,
-    exportStepFill: document.getElementById('v3d-step-fill')!,
-    exportStepError: document.getElementById('v3d-step-err')!,
     bomList: document.getElementById('bom-list')!,
     propsPanel: document.getElementById('props-panel')!,
     projectName: document.getElementById('project-name')!,
@@ -207,8 +260,32 @@ const panels = initPanels(
     drcList: document.getElementById('drc-list')!,
   },
   toolManager,
-  { focusComponent, focusNet, boardOpened, sendOp: (op) => wsApi.sendOp(op), focusPoint },
+  { focusComponent, focusNet, boardOpened, sendOp: (op) => wsApi.sendOp(op), focusPoint, importSvg: pickSvg },
 );
+
+// Drop an .svg anywhere on the board view to import it as a silk graphic at
+// the drop point, on the silk layer facing the viewer.
+viewportEl.addEventListener('dragover', (ev) => {
+  if (ev.dataTransfer && Array.from(ev.dataTransfer.items).some((i) => i.kind === 'file')) {
+    ev.preventDefault();
+    ev.dataTransfer.dropEffect = 'copy';
+  }
+});
+viewportEl.addEventListener('drop', (ev) => {
+  const file = Array.from(ev.dataTransfer?.files ?? []).find((f: File) => /\.svg$/i.test(f.name) || f.type === 'image/svg+xml');
+  if (!file) return;
+  ev.preventDefault();
+  const state = store.get();
+  const layer = state.view.flipped ? 'B.Silk' : 'F.Silk';
+  let at: Point | undefined;
+  if (currentView !== '3d') {
+    const rect = canvas.getBoundingClientRect();
+    at = screenToWorld(state.view, { x: ev.clientX - rect.left, y: ev.clientY - rect.top });
+  } else {
+    at = viewer3d.pickBoardPoint(ev.clientX, ev.clientY) ?? undefined;
+  }
+  void file.text().then((t: string) => importSvgText(t, file.name, layer, at));
+});
 
 const renderer = createRenderer(canvas, () => store.get(), (ctx2d, view, state) => {
   toolManager.active().drawOverlay?.(ctx2d, view, state);
@@ -233,7 +310,21 @@ const viewControls = attachViewControls(
 
 const viewer3dCanvas = document.getElementById('viewer3d-canvas') as HTMLCanvasElement;
 const viewer3dHud = document.getElementById('viewer3d-hud') as HTMLElement;
-const viewer3d = createViewer3D(viewer3dCanvas, viewportEl);
+const viewer3d = createViewer3D(viewer3dCanvas, viewportEl, {
+  getState: () => store.get(),
+  setState: (patch) => store.set(patch),
+  sendOp: (op) => wsApi.sendOp(op),
+});
+// Keep the 3D selection frame in step with the shared selection.
+let lastSel3d: AppState['selection'] = null;
+let lastVis3d: AppState['layerVisibility'] | null = null;
+store.subscribe((state) => {
+  if (state.selection !== lastSel3d || state.layerVisibility !== lastVis3d) {
+    lastSel3d = state.selection;
+    lastVis3d = state.layerVisibility;
+    viewer3d.refreshSelection();
+  }
+});
 
 // Keep the viewer's board in sync (rebuilds itself only when the 3D tab is up).
 let lastBoard3d: Board | null = null;
@@ -287,6 +378,7 @@ store.subscribe((state) => {
   if (!flipViewBtn) return;
   flipViewBtn.textContent = state.view.flipped ? 'Back' : 'Front';
   flipViewBtn.classList.toggle('flipped', state.view.flipped);
+  viewer3d.setFlipped(state.view.flipped);
 });
 
 (document.getElementById('v3d-components') as HTMLInputElement)?.addEventListener('change', (e) => {
@@ -295,6 +387,10 @@ store.subscribe((state) => {
 (document.getElementById('v3d-silk') as HTMLInputElement)?.addEventListener('change', (e) => {
   viewer3d.setShowSilk((e.target as HTMLInputElement).checked);
 });
+
+// Export modal (export-modal.ts): the 3D HUD's Export… button, or E in either view.
+const exportModal = createExportModal({ getBoard: () => store.get().board, download: downloadBlob });
+document.getElementById('v3d-export-btn')?.addEventListener('click', () => exportModal.open());
 
 // ---------------------------------------------------------------------------
 // Pointer routing: hover (always) + active tool's down/move/up/dblclick.
@@ -316,7 +412,7 @@ function toPointerEvt(ev: MouseEvent, state: AppState): PointerEvt {
 canvas.addEventListener('mousemove', (ev) => {
   const state = store.get();
   const world = screenToWorld(state.view, canvasPoint(ev));
-  const hover = state.board ? hitTest(state.board, world, state.view.scale) : null;
+  const hover = state.board ? hitTest(state.board, world, state.view.scale, state.layerVisibility) : null;
   store.set({ cursorMm: world, hover });
   toolManager.active().onPointerMove?.(toPointerEvt(ev, store.get()), toolCtx);
 });
@@ -379,6 +475,12 @@ window.addEventListener('keydown', (ev) => {
     toolManager.setActive('select');
     return;
   }
+  if (ev.code === 'KeyF' && (ev.metaKey || ev.ctrlKey) && !ev.shiftKey && !ev.altKey) {
+    // Cmd/Ctrl+F focuses the header search box from anywhere, even another input.
+    ev.preventDefault();
+    (document.getElementById('search-input') as HTMLInputElement | null)?.focus();
+    return;
+  }
   if (isTypingTarget(ev)) return;
 
   // Arrow keys walk the selected sidebar list (nets, or BOM components).
@@ -406,6 +508,19 @@ window.addEventListener('keydown', (ev) => {
 
   // Modifier chords (⌘S, ⌘C, …) are never tool shortcuts.
   if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+
+  // 1..6 show only that copper layer (stack order, 1 = F.Cu); 0 shows them all.
+  const digit = /^Digit([0-9])$/.exec(ev.code);
+  if (digit && !ev.shiftKey) {
+    const n = Number(digit[1]);
+    if (panels.soloLayerAt(n === 0 ? null : n - 1)) ev.preventDefault();
+    return;
+  }
+
+  if (ev.code === 'KeyE') {
+    exportModal.open();
+    return;
+  }
 
   const toolId = TOOL_SHORTCUTS[ev.code];
   if (toolId) {

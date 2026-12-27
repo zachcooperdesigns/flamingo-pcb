@@ -14,7 +14,7 @@ import type {
   SilkItem,
   Zone,
 } from '../src/index.js';
-import { runDRC, RULESETS, parseBoard, fillAllZones } from '../src/index.js';
+import { runDRC, runDrcAdvisories, RULESETS, parseBoard, fillAllZones, padOutline, silkClearanceRegions, groupFillRings, pointInPolygon } from '../src/index.js';
 
 // ---------------------------------------------------------------------------
 // Fixture helpers
@@ -101,6 +101,7 @@ describe('RULESETS', () => {
       copperToEdge: 0.3,
       holeToHole: 0.5,
       minSilkWidth: 0.15,
+      silkToPad: 0.15,
     });
   });
 
@@ -116,6 +117,7 @@ describe('RULESETS', () => {
         copperToEdge: 0.3,
         holeToHole: 0.5,
         minSilkWidth: 0.15,
+        silkToPad: 0.15,
       });
     }
   });
@@ -314,29 +316,55 @@ describe('runDRC', () => {
     expect(violationsOf(b, 'courtyard-overlap')).toHaveLength(0);
   });
 
-  it('silk-over-pad: silk line crossing an exposed SMD pad on the same side violates', () => {
+  it('silk-over-pad: strokes and artwork over a pad are clipped at output, not reported', () => {
+    const square = (h: number): Point[] => [
+      { x: -h, y: -h },
+      { x: h, y: -h },
+      { x: h, y: h },
+      { x: -h, y: h },
+    ];
     const silk: SilkItem[] = [{ kind: 'line', start: { x: -1, y: 0 }, end: { x: 1, y: 0 }, width: 0.2 }];
     const b = base();
     b.components.push(
-      makeComponent('R1', { x: 0, y: 0 }, [smdPad('1', 'top', { x: 0, y: 0 })], {
-        footprintOverrides: { silk },
-      }),
+      makeComponent('R1', { x: 0, y: 0 }, [smdPad('1', 'top', { x: 0, y: 0 })], { footprintOverrides: { silk } }),
     );
-
-    const violations = violationsOf(b, 'silk-over-pad');
-    expect(violations.length).toBeGreaterThan(0);
-    expect(violations[0].items).toEqual(expect.arrayContaining(['R1', 'R1.1']));
+    b.silkLines.push({ id: 'SL1', layer: 'F.Silk', start: { x: -2, y: 0 }, end: { x: 2, y: 0 }, width: 0.15 });
+    b.silkGroups = [
+      { id: 'G1', name: 'logo', layer: 'F.Silk', at: { x: 0, y: 0 }, rotation: 0, scale: 1, fills: [[square(3)]], lines: [], texts: [] },
+    ];
+    expect(violationsOf(b, 'silk-over-pad').filter((v) => v.items.includes('SL1') || v.items.includes('G1'))).toHaveLength(0);
   });
 
-  it('silk-over-pad: a board-level silk LINE crossing an exposed pad violates', () => {
+  it('silkClearanceRegions: one region per exposed pad on that side plus every hole, grown by the clearance', () => {
     const b = base();
     b.components.push(makeComponent('R1', { x: 0, y: 0 }, [smdPad('1', 'top', { x: 0, y: 0 })]));
-    // F.Silk line running straight across the top-side pad at the origin.
-    b.silkLines.push({ id: 'SL1', layer: 'F.Silk', start: { x: -2, y: 0 }, end: { x: 2, y: 0 }, width: 0.15 });
+    b.holes.push({ id: 'H1', at: { x: 10, y: 0 }, drill: 1, padDiameter: 1, plated: false });
+    const front = silkClearanceRegions(b, 'F.Silk', 0.15);
+    expect(front).toHaveLength(2); // the top pad + the hole
+    expect(silkClearanceRegions(b, 'B.Silk', 0.15)).toHaveLength(1); // hole only
+    const padMaxY = Math.max(...padOutline(b.components[0]!, b.components[0]!.footprint.pads[0]!).map((p) => p.y));
+    expect(Math.max(...front[0]!.map((p) => p.y))).toBeCloseTo(padMaxY + 0.15, 2);
+  });
 
-    const violations = violationsOf(b, 'silk-over-pad');
-    expect(violations.length).toBeGreaterThan(0);
-    expect(violations[0].items).toEqual(expect.arrayContaining(['SL1', 'R1.1']));
+  it('silk-over-pad: TEXT over a pad is a violation; text only inside its clearance is a non-gating advisory', () => {
+    const on = base();
+    on.components.push(makeComponent('R1', { x: 0, y: 0 }, [smdPad('1', 'top', { x: 0, y: 0 })]));
+    on.silk.push({ id: 'T1', layer: 'F.Silk', at: { x: 0, y: 0 }, text: 'X', height: 0.8, rotation: 0 });
+    const hit = violationsOf(on, 'silk-over-pad');
+    expect(hit.length).toBeGreaterThan(0);
+    expect(hit[0].items).toEqual(expect.arrayContaining(['T1', 'R1.1']));
+
+    // Text box edge 0.1mm from the pad: inside the 0.15mm clearance.
+    const near = base();
+    near.components.push(makeComponent('R1', { x: 0, y: 0 }, [smdPad('1', 'top', { x: 0, y: 0 })]));
+    const padEdge = Math.max(...padOutline(near.components[0]!, near.components[0]!.footprint.pads[0]!).map((p) => p.y));
+    near.silk.push({ id: 'T2', layer: 'F.Silk', at: { x: 0, y: padEdge + 0.1 + 0.4 }, text: 'X', height: 0.8, rotation: 0 });
+    expect(violationsOf(near, 'silk-over-pad')).toHaveLength(0);
+    const advisories = runDrcAdvisories(near);
+    expect(advisories.map((v) => v.rule)).toEqual(['silk-near-pad']);
+    expect(advisories[0]!.items).toEqual(['T2', 'R1.1']);
+    // Text on the pad is the violation alone, not also an advisory.
+    expect(runDrcAdvisories(on)).toHaveLength(0);
   });
 
   it('silk-over-pad: a silk line clear of every pad does NOT violate', () => {
@@ -388,6 +416,24 @@ describe('runDRC', () => {
     const violations = violationsOf(b, 'silk-over-pad');
     expect(violations.length).toBeGreaterThan(0);
     expect(violations.some((v) => v.items.includes('R1') && v.items.includes('U8.1'))).toBe(true);
+  });
+
+  it('silk-over-pad: with labels off (silkRefdes: false), a blocked label is not checked, but footprint silk text still is', () => {
+    const b = base();
+    b.silkRefdes = false;
+    b.components.push(makeComponent('R1', { x: 0, y: 0 }, [smdPad('1', 'top', { x: 0, y: 0 })]));
+    b.components.push(
+      makeComponent('U8', { x: 0, y: 0 }, [smdPad('1', 'top', { x: 0, y: 0 }, { w: 12, h: 12 })]),
+    );
+    expect(violationsOf(b, 'silk-over-pad').some((v) => v.items.includes('R1'))).toBe(false);
+
+    // Footprint silk is unaffected by the setting. Only text is reported:
+    // lines and outlines are clipped back from pads at output instead.
+    const silk: SilkItem[] = [{ kind: 'text', at: { x: 0, y: 20 }, text: 'X', height: 0.8, rotation: 0 }];
+    b.components.push(
+      makeComponent('R3', { x: 0, y: 0 }, [smdPad('1', 'top', { x: 0, y: 20 })], { footprintOverrides: { silk } }),
+    );
+    expect(violationsOf(b, 'silk-over-pad').some((v) => v.items.includes('R3'))).toBe(true);
   });
 
   it('unconnected-net: net with two unbridged pads violates', () => {
@@ -776,13 +822,10 @@ describe('runDRC — blinker-routed fixture (filled zones)', () => {
     expect(violations.filter((v) => v.rule === 'clearance')).toHaveLength(0);
   });
 
-  it('still surfaces the board\'s genuine, unrelated violations (silk over pads)', () => {
-    const byRule = new Map<string, number>();
-    for (const v of violations) byRule.set(v.rule, (byRule.get(v.rule) ?? 0) + 1);
-    expect(byRule.get('silk-over-pad') ?? 0).toBeGreaterThan(0);
-    // Nothing else should remain: the epsilon fix resolves both the
-    // zone-fill and pad-clearance boundary noise in this fixture.
-    expect(new Set(violations.map((v) => v.rule))).toEqual(new Set(['silk-over-pad']));
+  it('is DRC-clean: its only remaining findings were silk strokes over pads, now clipped at output', () => {
+    // The epsilon fix resolves the zone-fill and pad-clearance boundary noise;
+    // the footprint outlines that crossed pads are clipped by silkToPad.
+    expect(violations).toEqual([]);
   });
 });
 
@@ -838,5 +881,124 @@ describe('runDRC — bom-comment-conflict', () => {
     const b = base();
     b.components.push(comp('TP1', 5, 'TESTPOINT', 'TP A'), comp('TP2', 15, 'TESTPOINT', 'TP B'));
     expect(violationsOf(b, 'bom-comment-conflict')).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Countersunk mounting holes
+// ---------------------------------------------------------------------------
+
+describe('runDRC — countersunk hole', () => {
+  // 2.2mm NPTH at (10,10), 4.4mm x 90 deg countersink on the bottom: the cone
+  // clears r=2.2 on the bottom face and is 1.1mm deep in the 1.6mm board.
+  function sunk(layers: 2 | 4 = 2): Board {
+    const b = newBoard('t', layers);
+    b.holes.push({
+      id: 'H1',
+      at: { x: 10, y: 10 },
+      drill: 2.2,
+      padDiameter: 2.2,
+      plated: false,
+      countersink: { diameter: 4.4, side: 'bottom' },
+    });
+    return b;
+  }
+  /**
+   * A 1x1 pad centred 1.9mm from the hole: 0.3mm clear of the drill, inside
+   * the countersink. (A footprint's 'top' pad lands on its component's side.)
+   */
+  function padBeside(side: 'top' | 'bottom'): ComponentInst {
+    return makeComponent(`P${side}`, { x: 11.9, y: 10 }, [smdPad('1', 'top', { x: 0, y: 0 })], { side });
+  }
+
+  it('flags a pad inside the countersink on the countersunk side', () => {
+    const b = sunk();
+    b.components.push(padBeside('bottom'));
+    const violations = violationsOf(b, 'clearance');
+    expect(violations).toHaveLength(1);
+    expect(violations[0].items).toEqual(expect.arrayContaining(['H1', 'Pbottom.1']));
+    expect(violations[0].message).toContain('countersink of hole H1');
+    expect(violations[0].message).toContain('B.Cu');
+  });
+
+  it('does NOT flag the same pad on the other side', () => {
+    const b = sunk();
+    b.components.push(padBeside('top'));
+    expect(runDRC(b).filter((v) => v.items.includes('H1'))).toHaveLength(0);
+  });
+
+  it('flags a pad just outside the countersink but inside the hole-to-copper clearance', () => {
+    const b = sunk();
+    // Pad edge at 2.2 + 0.1 from the hole centre: 0.1mm < the 0.127mm floor.
+    b.components.push(makeComponent('P1', { x: 12.8, y: 10 }, [smdPad('1', 'top', { x: 0, y: 0 })], { side: 'bottom' }));
+    expect(violationsOf(b, 'clearance')).toHaveLength(1);
+    b.components[0].at = { x: 12.9, y: 10 }; // 0.2mm: clear
+    expect(violationsOf(b, 'clearance')).toHaveLength(0);
+  });
+
+  it('flags a track in the countersink on the countersunk face and on inner layers, not on the far face', () => {
+    const flagged = (layer: 'F.Cu' | 'In1.Cu' | 'In2.Cu' | 'B.Cu'): boolean => {
+      const b = sunk(4);
+      b.nets.push({ name: 'N1', class: 'default', pins: [] });
+      b.tracks.push({ id: 'T1', net: 'N1', layer, width: 0.2, seg: { type: 'line', start: { x: 11.8, y: 5 }, end: { x: 11.8, y: 15 } } });
+      return violationsOf(b, 'clearance').length > 0;
+    };
+    expect(flagged('B.Cu')).toBe(true);
+    expect(flagged('In2.Cu')).toBe(true);
+    expect(flagged('In1.Cu')).toBe(true); // no stackup: every inner layer is treated as cut
+    expect(flagged('F.Cu')).toBe(false);
+  });
+
+  it('flags a via in the countersink', () => {
+    const b = sunk();
+    b.nets.push({ name: 'N1', class: 'default', pins: [] });
+    b.vias.push({ id: 'V1', net: 'N1', at: { x: 12.1, y: 10 }, drill: 0.3, diameter: 0.6 });
+    expect(violationsOf(b, 'clearance').some((v) => v.items.includes('V1') && v.items.includes('H1'))).toBe(true);
+  });
+
+  it('flags a courtyard overlapping the countersink on that side only', () => {
+    const part = (side: 'top' | 'bottom'): ComponentInst =>
+      // Pad well clear at x=14; courtyard reaches back to x=11.5, inside r=2.2.
+      makeComponent('U1', { x: 14, y: 10 }, [smdPad('1', 'top', { x: 0, y: 0 })], {
+        side,
+        footprintOverrides: { courtyard: [rectPoly(-2.5, -1, 5, 2)] },
+      });
+    const bottom = sunk();
+    bottom.components.push(part('bottom'));
+    const violations = violationsOf(bottom, 'courtyard-overlap');
+    expect(violations).toHaveLength(1);
+    expect(violations[0].items).toEqual(['U1', 'H1']);
+
+    const top = sunk();
+    top.components.push(part('top'));
+    expect(violationsOf(top, 'courtyard-overlap')).toHaveLength(0);
+  });
+
+  it('flags a countersink deeper than the board', () => {
+    const b = sunk();
+    b.holes[0].countersink = { diameter: 6, side: 'bottom' }; // 1.9mm deep
+    const violations = violationsOf(b, 'countersink');
+    expect(violations).toHaveLength(1);
+    expect(violations[0].message).toContain('1.90mm deep');
+    expect(violationsOf(sunk(), 'countersink')).toHaveLength(0);
+  });
+
+  it('keeps pour copper out of the countersink on the layers it cuts', () => {
+    const b = sunk();
+    b.outline = rectOutline(20, 20);
+    b.nets.push({ name: 'GND', class: 'default', pins: [] });
+    for (const layer of ['F.Cu', 'B.Cu'] as const) {
+      b.zones.push({ id: layer, layer, net: 'GND', polygon: rectPoly(0, 0, 20, 20), clearance: 0.2, minWidth: 0.2, thermal: { gap: 0.3, spokeWidth: 0.3 } });
+    }
+    const filled = fillAllZones(b);
+    const copperAt = (layer: string, p: Point): boolean =>
+      groupFillRings(filled.zones.find((z) => z.layer === layer)!.fill!).some(
+        (g) => pointInPolygon(p, g.outer) && !g.holes.some((h) => pointInPolygon(p, h)),
+      );
+    const inCone = { x: 11.9, y: 10 }; // 1.9mm out: clear of the drill, inside the countersink
+    expect(copperAt('B.Cu', inCone)).toBe(false);
+    expect(copperAt('F.Cu', inCone)).toBe(true);
+    expect(copperAt('B.Cu', { x: 13, y: 10 })).toBe(true);
+    expect(runDRC(filled).filter((v) => v.rule === 'clearance')).toHaveLength(0);
   });
 });

@@ -21,7 +21,10 @@ import {
   capsulePolygon,
 } from './geometry.js';
 import { copperLayersOf, padCopperLayers } from './layers.js';
-import { componentLabelPlacement } from './labels.js';
+import { componentLabelHidden, componentLabelPlacement, componentSilkHidden, showsRefdesLabels } from './labels.js';
+import { allSilkFills, allSilkLines, allSilkTexts } from './silkgroup.js';
+import { DEFAULT_SILK_TO_PAD, silkClearanceUnion } from './silkclip.js';
+import { RULESETS } from './drc/rules.js';
 import type { RatLine } from './connectivity.js';
 
 export interface RenderOpts {
@@ -366,6 +369,13 @@ export function renderSVG(b: Board, opts: RenderOpts = {}): string {
         `<circle cx="${fmt(p.x)}" cy="${fmt(p.y)}" r="${fmt(h.drill / 2)}" fill="none" stroke="${EDGE_COLOR}" stroke-width="0.1"/>`,
       );
     }
+    // Countersink: a dashed circle in the colour of the face it is cut into.
+    const csLayer: LayerId = h.countersink?.side === 'top' ? 'F.Cu' : 'B.Cu';
+    if (h.countersink && layerOn(csLayer)) {
+      parts.push(
+        `<circle class="countersink" cx="${fmt(p.x)}" cy="${fmt(p.y)}" r="${fmt(h.countersink.diameter / 2)}" fill="none" stroke="${LAYER_COLORS[csLayer]}" stroke-width="0.1" stroke-dasharray="0.4 0.25"/>`,
+      );
+    }
   }
 
   // ---- silk (bottom-up: B.Silk then F.Silk) ----
@@ -374,16 +384,20 @@ export function renderSVG(b: Board, opts: RenderOpts = {}): string {
     if (!layerOn(silkLayer)) continue;
     const side: 'top' | 'bottom' = silkLayer === 'F.Silk' ? 'top' : 'bottom';
     const color = SILK_COLOR[silkLayer];
+    const silkStart = parts.length;
 
     // footprint silk items, per component on this side
     for (const c of b.components) {
       if (c.side !== side) continue;
       const mirror = c.side === 'bottom';
-      for (const item of c.footprint.silk) {
-        parts.push(...renderSilkItem(item, c, mirror, color));
+      if (!componentSilkHidden(c)) {
+        for (const item of c.footprint.silk) {
+          parts.push(...renderSilkItem(item, c, mirror, color));
+        }
       }
       // refdes label: always rendered, adjacent to the component body
       // (below/right/left/above, pad-avoiding) per componentLabelPlacement.
+      if (componentLabelHidden(c) || !showsRefdesLabels(b)) continue;
       const lp = componentLabelPlacement(b, c);
       const at = svg(lp.at);
       parts.push(
@@ -391,8 +405,17 @@ export function renderSVG(b: Board, opts: RenderOpts = {}): string {
       );
     }
 
-    // board-level silk text on this side
-    for (const s of b.silk) {
+    // silk-group filled artwork on this side (even-odd, so holes stay open)
+    for (const f of allSilkFills(b)) {
+      if (f.layer !== silkLayer) continue;
+      const d = f.rings
+        .map((r) => r.map((p, i) => `${i === 0 ? 'M' : 'L'}${fmt(svg(p).x)} ${fmt(svg(p).y)}`).join('') + 'Z')
+        .join('');
+      parts.push(`<path d="${d}" fill="${color}" fill-rule="evenodd"/>`);
+    }
+
+    // board-level silk text on this side (loose + grouped)
+    for (const s of allSilkTexts(b)) {
       if (s.layer !== silkLayer) continue;
       const p = svg(s.at);
       const svgRot = -s.rotation;
@@ -402,13 +425,30 @@ export function renderSVG(b: Board, opts: RenderOpts = {}): string {
       );
     }
 
-    // board-level silk lines (mechanical reference outlines) on this side
-    for (const line of b.silkLines) {
+    // board-level silk lines (loose reference outlines + grouped strokes) on this side
+    for (const line of allSilkLines(b)) {
       if (line.layer !== silkLayer) continue;
       const s = svg(line.start);
       const e = svg(line.end);
       parts.push(
         `<line x1="${fmt(s.x)}" y1="${fmt(s.y)}" x2="${fmt(e.x)}" y2="${fmt(e.y)}" stroke="${color}" stroke-width="${fmt(line.width)}" stroke-linecap="round"/>`,
+      );
+    }
+
+    // Mask this layer's silk off exposed pads/holes, matching the Gerber clip (silkclip.ts).
+    const clip = silkClearanceUnion(b, silkLayer, RULESETS[b.rules]?.silkToPad ?? DEFAULT_SILK_TO_PAD);
+    if (clip.length && parts.length > silkStart) {
+      const id = `silkclip-${silkLayer === 'F.Silk' ? 'F' : 'B'}`;
+      const d = clip
+        .flat()
+        .map((r) => r.map((p, i) => `${i === 0 ? 'M' : 'L'}${fmt(svg(p).x)} ${fmt(svg(p).y)}`).join('') + 'Z')
+        .join('');
+      const body = parts.splice(silkStart);
+      parts.push(
+        `<mask id="${id}" maskUnits="userSpaceOnUse" x="-10000" y="-10000" width="20000" height="20000"><rect x="-10000" y="-10000" width="20000" height="20000" fill="white"/><path d="${d}" fill="black" fill-rule="evenodd"/></mask>`,
+        `<g mask="url(#${id})">`,
+        ...body,
+        '</g>',
       );
     }
   }

@@ -2,6 +2,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +12,8 @@ import { startServer, type StartedServer } from './http.js';
 import { listServers, projectSlug, registerServer, ROUTER_DOMAIN, unregisterServerSync } from './registry.js';
 import { ROUTER_PORT, startRouter } from './router.js';
 
-const VERSION = '0.1.0';
+/** The version in packages/server/package.json, raised with the root package.json (see README, Versions). */
+const VERSION = createRequire(import.meta.url)('../package.json').version as string;
 const DEFAULT_PORT = 4242;
 /** How far past DEFAULT_PORT `serve` looks for a free port when FLAMINGO_PORT isn't set. */
 const PORT_SEARCH = 100;
@@ -21,7 +23,8 @@ const USAGE = `Usage:
   flamingo router [--port <n>]       front door: <project>.${ROUTER_DOMAIN} -> its server
   flamingo router install            run the router at login (macOS LaunchAgent)
   flamingo router uninstall
-  flamingo list                      running projects`;
+  flamingo list                      running projects
+  flamingo import <project.epro> [out.flamingo] [--pcb name]`;
 
 const LAUNCH_LABEL = 'com.cwandt.flamingo.router';
 const launchAgentPath = (): string => join(homedir(), 'Library', 'LaunchAgents', `${LAUNCH_LABEL}.plist`);
@@ -138,6 +141,20 @@ async function router(args: string[]): Promise<void> {
   console.log(`Flamingo router on port ${port}: http://<project>.${ROUTER_DOMAIN}${port === 80 ? '' : `:${port}`}`);
 }
 
+async function importCmd(srcArg: string, outArg: string | undefined, pcbName: string | undefined): Promise<void> {
+  const { importEpro } = await import('./import/epro.js');
+  const src = resolve(process.cwd(), srcArg);
+  const out = resolve(process.cwd(), outArg ?? basename(src, extname(src)) + '.flamingo');
+  const { board, warnings } = importEpro(src, { pcbName });
+  const doc = new Doc(board, out);
+  await doc.save();
+  for (const w of warnings) console.warn(`[import] ${w}`);
+  console.log(
+    `Imported "${board.name}" -> ${out}: ${board.components.length} components, ${board.nets.length} nets, ` +
+      `${board.tracks.length} tracks, ${board.vias.length} vias, ${board.zones.length} zones (${warnings.length} warning(s))`,
+  );
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const command = args[0];
@@ -149,6 +166,11 @@ async function main(): Promise<void> {
     await router(args.slice(1));
   } else if (command === 'list') {
     for (const s of await listServers()) console.log(`http://${s.name}.${ROUTER_DOMAIN}  port ${s.port}  ${s.file}`);
+  } else if (command === 'import' && args[1]) {
+    const pcbFlag = args.indexOf('--pcb');
+    const pcbName = pcbFlag !== -1 ? args[pcbFlag + 1] : undefined;
+    const rest = args.slice(2).filter((a, i) => pcbFlag === -1 || (i + 2 !== pcbFlag && i + 2 !== pcbFlag + 1));
+    await importCmd(args[1], rest[0], pcbName);
   } else {
     console.error(USAGE);
     process.exitCode = 1;

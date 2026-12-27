@@ -1,11 +1,14 @@
+import { createRequire } from 'node:module';
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type {
   Board,
   ComponentInst,
+  Countersink,
   DrcViolation,
   Footprint,
   Keepout,
@@ -17,16 +20,20 @@ import type {
   OpResult,
   PathSeg,
   Point,
+  SchematicSymbol,
   SilkText,
   SilkLine,
+  SilkGroup,
   Track,
   Via,
   Zone,
 } from '@flamingo/engine';
 import {
+  MASKS,
   boardBBox,
   fillAllZones,
   isFullyRouted,
+  isSlot,
   LABEL_NETS_LAYER,
   LABEL_PADS_LAYER,
   newBoard,
@@ -35,17 +42,28 @@ import {
   ratsnest,
   rubberBandReshape,
   runDRC,
+  runDrcAdvisories,
   tracksAtPad,
+  svgToSilk,
+  localizeSilkContents,
+  silkGroupCenter,
+  silkGroupSize,
+  rescaleSilkGroupAboutCenter,
+  setSilkGroupMirror,
+  setSilkGroupRotation,
+  centerSilkGroupAt,
 } from '@flamingo/engine';
-import { exportFab } from '@flamingo/fab';
+import { countersinkNote, exportFab } from '@flamingo/fab';
 import { getDatasheet } from '@flamingo/parts';
 import type { JlcStock, PartInfo, SearchOpts } from '@flamingo/parts';
 import type { Doc } from './document.js';
 import type { RouteRunner } from './route.js';
 import { formatAutorouteSummary, runAutorouteBroadcast } from './autoroute.js';
-import { pngDimensions, renderPNG } from './screenshot.js';
+import { pngDimensions, renderPNGDetailed } from './screenshot.js';
 import { checkStock, stockCheckEnabled } from './stock.js';
 import { exportStep } from './step.js';
+import { boardSchematic, schematicFileBase, schematicPng, schematicSummary } from './schematic.js';
+import { importEpro } from './import/epro.js';
 
 /**
  * Parts API injected into the MCP context so tests can supply a mock (no
@@ -57,6 +75,16 @@ export interface PartsApi {
   searchParts(query: string, opts?: SearchOpts): Promise<PartInfo[]>;
   /** JLCPCB assembly-library stock for one LCSC id (see @flamingo/parts fetchJlcStock). */
   fetchStock(lcsc: string): Promise<JlcStock>;
+  /**
+   * Schematic symbol of a part, null when it has none (see @flamingo/parts
+   * fetchSymbol). Optional: without it export_schematic draws generic boxes.
+   */
+  fetchSymbol?(lcsc: string): Promise<SchematicSymbol | null>;
+}
+
+/** Symbol loader for the schematic export, from the injected parts API. */
+export function symbolLoader(ctx: McpContext): (lcsc: string) => Promise<SchematicSymbol | null> {
+  return async (lcsc) => (await ctx.partsApi.fetchSymbol?.(lcsc)) ?? null;
 }
 
 export interface McpContext {
@@ -108,8 +136,9 @@ function formatComponent(c: ComponentInst): string {
 // get_board_state / describe_connections summaries
 // ---------------------------------------------------------------------------
 
-function summarizeBoardState(board: Board): string {
+function summarizeBoardState(board: Board, lastSaveError?: string): string {
   const lines: string[] = [];
+  if (lastSaveError) lines.push(`WARNING: last save to disk failed: ${lastSaveError}`);
   lines.push(`Board "${board.name}" — ${board.copperLayers}-layer (${board.rules})`);
 
   if (board.outline.length > 0) {
@@ -144,10 +173,37 @@ function summarizeBoardState(board: Board): string {
 
   lines.push(
     `Tracks: ${board.tracks.length}, Vias: ${board.vias.length}, Zones: ${board.zones.length}, ` +
-      `Keepouts: ${board.keepouts.length}, Mounting holes: ${board.holes.length}, Silk texts: ${board.silk.length}`,
+      `Keepouts: ${board.keepouts.length}, Mounting holes: ${board.holes.length}, Silk texts: ${board.silk.length}, ` +
+      `Silk lines: ${board.silkLines.length}, Silk groups: ${(board.silkGroups ?? []).length}`,
   );
+  for (const h of board.holes) {
+    lines.push(
+      `  hole ${h.id} at (${fmt(h.at.x)}, ${fmt(h.at.y)}): ${isSlot(h) ? `${fmt(h.slotLength!)}x${fmt(h.drill)}mm slot` : `${fmt(h.drill)}mm drill`}` +
+        `, ${h.plated ? 'plated' : 'unplated'}${h.countersink ? `, ${describeCountersink(h.countersink)}` : ''}`,
+    );
+  }
+  for (const g of board.silkGroups ?? []) lines.push(`  ${describeSilkGroup(g)}`);
 
   return lines.join('\n');
+}
+
+function describeCountersink(c: Countersink): string {
+  return `countersunk ${fmt(c.diameter)}mm x ${fmt(c.angle ?? 90)} deg on the ${c.side} face`;
+}
+
+function describeSilkGroup(g: SilkGroup): string {
+  const c = silkGroupCenter(g);
+  const size = silkGroupSize(g);
+  const parts = [
+    g.fills.length ? `${g.fills.length} fill${g.fills.length === 1 ? '' : 's'}` : '',
+    g.lines.length ? `${g.lines.length} line${g.lines.length === 1 ? '' : 's'}` : '',
+    g.texts.length ? `texts ${g.texts.map((t) => JSON.stringify(t.text)).join(', ')}` : '',
+  ].filter(Boolean);
+  return (
+    `silk group ${g.id} "${g.name}" ${g.layer}: centre (${fmt(c.x)}, ${fmt(c.y)}), ` +
+    `${fmt(size.width)} x ${fmt(size.height)} mm, rot ${fmt(g.rotation)}, scale ${fmt(g.scale)}` +
+    `${g.mirror ? ', mirrored' : ''} — ${parts.join('; ')}`
+  );
 }
 
 function describeConnections(board: Board): string {
@@ -176,23 +232,25 @@ function formatDrcReport(violations: DrcViolation[]): string {
 
 /**
  * Geometry DRC plus the JLCPCB stock check. Stock-out findings join the
- * gating violation list; low/unknown-stock findings come back separately as
- * non-gating advisories. FLAMINGO_STOCK_CHECK=off skips the stock half.
+ * gating violation list. Non-gating advisories come back separately: silk
+ * text trimmed by a pad's clearance, then low/unknown stock.
+ * FLAMINGO_STOCK_CHECK=off skips the stock half.
  */
-async function runDrcWithStock(
+export async function runDrcWithStock(
   ctx: McpContext,
   board: Board,
 ): Promise<{ violations: DrcViolation[]; advisories: DrcViolation[] }> {
   const violations = runDRC(board);
-  if (!stockCheckEnabled()) return { violations, advisories: [] };
+  const advisories = runDrcAdvisories(board);
+  if (!stockCheckEnabled()) return { violations, advisories };
   const stock = await checkStock(board, (lcsc) => ctx.partsApi.fetchStock(lcsc));
-  return { violations: [...violations, ...stock.violations], advisories: stock.advisories };
+  return { violations: [...violations, ...stock.violations], advisories: [...advisories, ...stock.advisories] };
 }
 
 function formatStockAdvisories(advisories: DrcViolation[]): string {
   if (advisories.length === 0) return '';
   return (
-    `\n\nStock advisories (informational, never block export):\n` +
+    `\n\nAdvisories (informational, never block export):\n` +
     advisories.map((v) => `[${v.rule}] ${v.message} — items: ${v.items.join(', ')}`).join('\n')
   );
 }
@@ -208,6 +266,15 @@ export function resolveFabOutDir(ctx: McpContext, outDir?: string): string {
   if (outDir) return isAbsolute(outDir) ? outDir : join(ctx.projectDir, outDir);
   const base = ctx.doc.filePath ? dirname(ctx.doc.filePath) : ctx.projectDir;
   return join(base, 'fab');
+}
+
+/**
+ * Directories a board may be opened from (and /api/projects lists from).
+ * Shared by the open_board MCP tool and the /api/open + /api/projects HTTP
+ * routes so all three enforce the same containment boundary.
+ */
+export function boardSearchRoots(ctx: McpContext): string[] {
+  return [...new Set([resolve(ctx.projectDir), resolve(process.cwd())])];
 }
 
 // ---------------------------------------------------------------------------
@@ -340,7 +407,7 @@ const regionSchema = z.object({
  * `ctx`, no board state lives on the McpServer itself.
  */
 export function createMcpServer(ctx: McpContext): McpServer {
-  const server = new McpServer({ name: 'flamingo', version: '0.1.0' });
+  const server = new McpServer({ name: 'flamingo', version: createRequire(import.meta.url)('../package.json').version });
 
   server.registerTool(
     'new_board',
@@ -351,12 +418,19 @@ export function createMcpServer(ctx: McpContext): McpServer {
         copperLayers: z
           .union([z.literal(2), z.literal(4), z.literal(6)])
           .describe('Number of copper layers: 2, 4, or 6'),
+        overwrite: z
+          .boolean()
+          .optional()
+          .describe('Overwrite the destination .flamingo file if it already exists (default false)'),
       },
     },
-    async ({ name, copperLayers }) => {
+    async ({ name, copperLayers, overwrite }) => {
       const board = newBoard(name, copperLayers);
       const safeName = name.replace(/[^a-zA-Z0-9_-]+/g, '_') || 'board';
       const filePath = join(ctx.projectDir, `${safeName}.flamingo`);
+      if (!overwrite && existsSync(filePath)) {
+        return errorResult(`"${filePath}" already exists — pass overwrite: true to replace it.`);
+      }
       ctx.doc.resetBoard(board, filePath, true);
       try {
         await ctx.doc.save();
@@ -364,6 +438,55 @@ export function createMcpServer(ctx: McpContext): McpServer {
         return errorResult(`board created but failed to save: ${err instanceof Error ? err.message : String(err)}`);
       }
       return textResult(`Created new board "${name}" (${copperLayers}-layer) — saved to ${filePath}`);
+    },
+  );
+
+  server.registerTool(
+    'import_board',
+    {
+      description:
+        'Import an EasyEDA Pro project (.epro) as a new Flamingo board: outline, components with their original footprints, nets, tracks, vias, pours, and mounting holes. Writes a .flamingo file inside the project and opens it. 2-layer boards only so far.',
+      inputSchema: {
+        source: z.string().describe('Path to the .epro file (absolute, or relative to the project directory)'),
+        path: z
+          .string()
+          .describe('Destination .flamingo path inside the project directory for the imported board'),
+        pcb: z.string().optional().describe('PCB document name inside the project, when it has more than one'),
+        overwrite: z
+          .boolean()
+          .optional()
+          .describe('Overwrite the destination .flamingo file if it already exists (default false)'),
+      },
+    },
+    async ({ source, path, pcb, overwrite }) => {
+      const src = resolve(isAbsolute(source) ? source : join(ctx.projectDir, source));
+      const abs = resolve(isAbsolute(path) ? path : join(ctx.projectDir, path));
+      if (extname(abs) !== '.flamingo' || !boardSearchRoots(ctx).some((r) => abs.startsWith(r + sep))) {
+        return errorResult(`path must be a .flamingo file inside the project (got "${abs}")`);
+      }
+      if (!overwrite && existsSync(abs)) {
+        return errorResult(`"${abs}" already exists — pass overwrite: true to replace it.`);
+      }
+      let board: Board;
+      let warnings: string[];
+      try {
+        ({ board, warnings } = importEpro(src, { pcbName: pcb }));
+      } catch (err) {
+        return errorResult(`import failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      await mkdir(dirname(abs), { recursive: true });
+      ctx.doc.resetBoard(board, abs, true);
+      try {
+        await ctx.doc.save();
+      } catch (err) {
+        return errorResult(`imported but failed to save: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      const summary =
+        `Imported "${board.name}" from ${src} -> ${abs}: ${board.components.length} component(s), ` +
+        `${board.nets.length} net(s), ${board.tracks.length} track(s), ${board.vias.length} via(s), ` +
+        `${board.zones.length} zone(s), ${board.holes.length} hole(s).`;
+      const warnText = warnings.length ? `\nWarnings:\n${warnings.map((w) => `- ${w}`).join('\n')}` : '';
+      return textResult(summary + warnText + '\nRun run_drc to check it against the Flamingo ruleset.');
     },
   );
 
@@ -376,7 +499,12 @@ export function createMcpServer(ctx: McpContext): McpServer {
       },
     },
     async ({ path }) => {
-      const abs = isAbsolute(path) ? path : join(ctx.projectDir, path);
+      const abs = resolve(isAbsolute(path) ? path : join(ctx.projectDir, path));
+      // Same containment rule as POST /api/open: a .flamingo file inside the
+      // project — never an arbitrary file elsewhere on disk.
+      if (extname(abs) !== '.flamingo' || !boardSearchRoots(ctx).some((r) => abs.startsWith(r + sep))) {
+        return errorResult(`path must be a .flamingo file inside the project (got "${abs}")`);
+      }
       let data: string;
       try {
         data = await readFile(abs, 'utf8');
@@ -399,9 +527,29 @@ export function createMcpServer(ctx: McpContext): McpServer {
 
   server.registerTool(
     'save_board',
-    { description: 'Save the current board to disk immediately.', inputSchema: {} },
-    async () => {
+    {
+      description:
+        'Save the current board to disk immediately. Pass path to save it under a new name ("save as") — the board keeps working from the new file; the old file is left as last written.',
+      inputSchema: {
+        path: z
+          .string()
+          .optional()
+          .describe('New .flamingo path to save as, absolute or relative to the project directory. Omit to save in place.'),
+      },
+    },
+    async ({ path }) => {
       try {
+        if (path !== undefined) {
+          const abs = resolve(isAbsolute(path) ? path : join(ctx.projectDir, path));
+          // Same containment rule as open_board/import_board: a .flamingo
+          // file inside the project — never an arbitrary path elsewhere.
+          if (extname(abs) !== '.flamingo' || !boardSearchRoots(ctx).some((r) => abs.startsWith(r + sep))) {
+            return errorResult(`path must be a .flamingo file inside the project (got "${abs}")`);
+          }
+          await mkdir(dirname(abs), { recursive: true });
+          await ctx.doc.saveAs(abs);
+          return textResult(`Saved as "${abs}" — future saves target this file.`);
+        }
         await ctx.doc.save();
       } catch (err) {
         return errorResult(err instanceof Error ? err.message : String(err));
@@ -417,7 +565,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
         'Get a compact human-readable summary of the current board: name, layers, outline, components, nets with routed status, and item counts.',
       inputSchema: {},
     },
-    () => textResult(summarizeBoardState(ctx.doc.board)),
+    () => textResult(summarizeBoardState(ctx.doc.board, ctx.doc.lastSaveError)),
   );
 
   server.registerTool(
@@ -556,7 +704,11 @@ export function createMcpServer(ctx: McpContext): McpServer {
         rotation: rotation ?? 0,
         side: side ?? 'top',
         fields: {
-          value: value ?? info.description ?? undefined,
+          // Bare value only (per CLAUDE.md: becomes the BOM Comment) -- the
+          // MPN is a reasonable stand-in when nothing was given; the long
+          // free-text `description` field must never land here (see the
+          // `description` field just below it, which does carry that text).
+          value: value ?? info.mpn ?? undefined,
           description: info.description,
           role,
           mfr: info.mfr,
@@ -645,6 +797,111 @@ export function createMcpServer(ctx: McpContext): McpServer {
   );
 
   server.registerTool(
+    'set_component_label',
+    {
+      description:
+        "Override where a component's auto-placed refdes silk label sits: pin its centre at x/y (world mm; it then rides along with the part), hide it (JLCPCB assembly reads the CPL, not the legend), or pass auto: true to return to automatic placement. Use it to clear silk-over-pad DRC hits the automatic solver cannot resolve in dense areas.",
+      inputSchema: {
+        refdes: z.string().describe('Reference designator of the component'),
+        x: z.number().optional().describe('Label centre X in mm (pass with y to pin the label)'),
+        y: z.number().optional().describe('Label centre Y in mm (pass with x to pin the label)'),
+        hidden: z.boolean().optional().describe('true to drop the label from silk, DRC and export; false to show it again'),
+        auto: z.boolean().optional().describe('true to remove any override (position and hidden) and restore automatic placement'),
+      },
+    },
+    ({ refdes, x, y, hidden, auto }) => {
+      const comp = ctx.doc.board.components.find((c) => c.refdes === refdes);
+      if (!comp) return errorResult(`Unknown refdes "${refdes}"`);
+      if (auto) {
+        const op: Op = { op: 'setComponentLabel', refdes };
+        return applyAndReport(ctx, op, () => `${refdes} label: automatic placement`);
+      }
+      if ((x === undefined) !== (y === undefined)) return errorResult('Pass both x and y to pin the label');
+      if (x === undefined && hidden === undefined) return errorResult('Nothing to do: pass x/y, hidden, or auto: true');
+      const label: { offset?: Point; hidden?: boolean } = { ...comp.label };
+      if (x !== undefined && y !== undefined) label.offset = { x: x - comp.at.x, y: y - comp.at.y };
+      if (hidden !== undefined) label.hidden = hidden;
+      if (label.hidden !== true) delete label.hidden;
+      const op: Op = { op: 'setComponentLabel', refdes, label };
+      const what = label.hidden ? 'hidden' : label.offset ? `pinned at (${x ?? comp.at.x + label.offset.x}, ${y ?? comp.at.y + label.offset.y})` : 'automatic placement';
+      return applyAndReport(ctx, op, () => `${refdes} label: ${what}`);
+    },
+  );
+
+  server.registerTool(
+    'set_component_silk',
+    {
+      description:
+        "Hide or show a component's footprint silk items (the outline lines/arcs that come with the LCSC footprint). Use hidden: true for parts packed so tightly that their outline lands on a neighbour's pad (silk-over-pad DRC); the refdes label is unaffected (see set_component_label).",
+      inputSchema: {
+        refdes: z.string().describe('Reference designator of the component'),
+        hidden: z.boolean().describe('true to drop the footprint silk from render, DRC and export; false to restore it'),
+      },
+    },
+    ({ refdes, hidden }) => {
+      if (!ctx.doc.board.components.some((c) => c.refdes === refdes)) return errorResult(`Unknown refdes "${refdes}"`);
+      const op: Op = { op: 'setComponentSilk', refdes, hidden };
+      return applyAndReport(ctx, op, () => `${refdes} footprint silk: ${hidden ? 'hidden' : 'shown'}`);
+    },
+  );
+
+  server.registerTool(
+    'set_component_model',
+    {
+      description:
+        "Give a component its own 3D model, for a part EasyEDA has no model for (it draws as a flat block in the 3D view and the STEP HD export). file is an OBJ beside the board file (path relative to it): millimetres, +Z up, colours as inline 'newmtl NAME / Kd r g b / endmtl' blocks with 'usemtl NAME' before the faces. The model's box is centred on origin (footprint mm, default the part's origin) with its bottom z above the board face; rotation turns it first. Omit file to go back to the LCSC part's model.",
+      inputSchema: {
+        refdes: z.string().describe('Reference designator of the component'),
+        file: z.string().optional().describe('OBJ path relative to the board file, e.g. models/u201.obj; omit to remove the model'),
+        origin: z.object({ x: z.number(), y: z.number() }).optional().describe('Where the centre of the model box sits, footprint mm (default 0, 0)'),
+        z: z.number().optional().describe('Height of the model bottom above the board face, mm (default 0)'),
+        rotation: z.object({ x: z.number(), y: z.number(), z: z.number() }).optional().describe('Degrees about x, y, z applied to the model before it is placed'),
+      },
+    },
+    ({ refdes, file, origin, z: zMm, rotation }) => {
+      if (!ctx.doc.board.components.some((c) => c.refdes === refdes)) return errorResult(`Unknown refdes "${refdes}"`);
+      const op: Op = { op: 'setComponentModel', refdes, ...(file !== undefined && { model: { file, ...(origin && { originMm: origin }), ...(zMm !== undefined && { zMm }), ...(rotation && { rotationDeg: rotation }) } }) };
+      return applyAndReport(ctx, op, () => (file === undefined ? `${refdes} model: the LCSC part's` : `${refdes} model: ${file}`));
+    },
+  );
+
+  server.registerTool(
+    'set_cpl_rotation',
+    {
+      description:
+        "Add a rotation offset (degrees CCW) to one part's row in the CPL placement file, for parts whose JLCPCB library image is turned relative to the footprint (pin 1 lands on the wrong corner in JLC's placement preview). Changes the CPL only: the part, its pads and its copper do not move. offset 0 clears it.",
+      inputSchema: {
+        refdes: z.string().describe('Reference designator of the component'),
+        offset: z.number().describe('Degrees CCW added to the CPL rotation after the side rule, e.g. 90, 180, 270; 0 clears'),
+      },
+    },
+    ({ refdes, offset }) => {
+      const op: Op = { op: 'setCplRotationOffset', refdes, offset };
+      return applyAndReport(ctx, op, () => {
+        const v = ctx.doc.board.components.find((c) => c.refdes === refdes)?.cplRotationOffset;
+        return `${refdes} CPL rotation offset: ${v === undefined ? 'none' : `${v} deg`}`;
+      });
+    },
+  );
+
+  server.registerTool(
+    'set_pad_paste',
+    {
+      description:
+        'Override stencil paste on one pad of a placed part. paste: false on an SMD pad leaves it bare (test / pogo pads that must stay flat); paste: true on a through-hole pad adds paste-in-hole (legs reflowed on the SMT line). Omit paste to restore the default (SMD pads get paste, through pads do not). The solder-mask opening is unaffected.',
+      inputSchema: {
+        refdes: z.string().describe('Reference designator of the component'),
+        pad: z.string().describe('Pad number as listed by parts_get, e.g. "1" or "A6"; every pad with that number is changed'),
+        paste: z.boolean().optional().describe('true = paste, false = no paste, omitted = default for the pad type'),
+      },
+    },
+    ({ refdes, pad, paste }) => {
+      const op: Op = { op: 'setPadPaste', refdes, pad, paste };
+      return applyAndReport(ctx, op, () => `${refdes}.${pad} paste: ${paste === undefined ? 'default' : paste ? 'on' : 'off'}`);
+    },
+  );
+
+  server.registerTool(
     'connect_pins',
     {
       description: 'Connect one or more pins to a net (creating the net if it does not already exist).',
@@ -679,10 +936,10 @@ export function createMcpServer(ctx: McpContext): McpServer {
       description: 'Define a net class with track/via routing rules.',
       inputSchema: {
         name: z.string().describe('Net class name'),
-        trackWidth: z.number().describe('Default track width in mm'),
-        clearance: z.number().describe('Minimum copper clearance in mm'),
-        viaDrill: z.number().describe('Via drill diameter in mm'),
-        viaDiameter: z.number().describe('Via pad diameter in mm'),
+        trackWidth: z.number().positive().describe('Default track width in mm'),
+        clearance: z.number().positive().describe('Minimum copper clearance in mm'),
+        viaDrill: z.number().positive().describe('Via drill diameter in mm'),
+        viaDiameter: z.number().positive().describe('Via pad diameter in mm'),
       },
     },
     ({ name, trackWidth, clearance, viaDrill, viaDiameter }) => {
@@ -714,9 +971,13 @@ export function createMcpServer(ctx: McpContext): McpServer {
         'Set the board outline. For "rect", give width/height (and optional cornerRadius for rounded corners). For "polygon", give a list of vertices (closed automatically). For "path", give a raw list of line/arc PathSegs.',
       inputSchema: {
         shape: z.enum(['rect', 'polygon', 'path']).describe('Outline shape kind'),
-        width: z.number().optional().describe('Rect width in mm (required for shape="rect")'),
-        height: z.number().optional().describe('Rect height in mm (required for shape="rect")'),
-        cornerRadius: z.number().optional().describe('Rect corner radius in mm; 0 or omitted = square corners'),
+        width: z.number().positive().optional().describe('Rect width in mm (required for shape="rect")'),
+        height: z.number().positive().optional().describe('Rect height in mm (required for shape="rect")'),
+        cornerRadius: z
+          .number()
+          .nonnegative()
+          .optional()
+          .describe('Rect corner radius in mm; 0 or omitted = square corners'),
         points: z.array(pointSchema).min(3).optional().describe('Polygon vertices in mm (required for shape="polygon")'),
         segs: z.array(pathSegSchema).min(1).optional().describe('Raw PathSeg list (required for shape="path")'),
       },
@@ -737,6 +998,41 @@ export function createMcpServer(ctx: McpContext): McpServer {
       }
       const op: Op = { op: 'setOutline', outline };
       return applyAndReport(ctx, op, () => `Set board outline (${outline.length} segment(s))`);
+    },
+  );
+
+  server.registerTool(
+    'set_board_thickness',
+    {
+      description:
+        'Set the finished board thickness in mm (1.6 on a new board). It is a fab order setting: Gerbers do not carry it, so order the same thickness. The 3D view and the STEP exports draw the board this thick, with top-side parts on its top face.',
+      inputSchema: { thickness: z.number().positive().max(10).describe('Board thickness in mm, e.g. 0.8, 1.6, 2.0') },
+    },
+    ({ thickness }) => applyAndReport(ctx, { op: 'setBoardMeta', thickness }, () => `Board thickness ${thickness} mm`),
+  );
+
+  server.registerTool(
+    'set_board_mask',
+    {
+      description:
+        'Set the solder mask colour (purple on a new board). It is a fab order setting: Gerbers do not carry it, so order the same colour. The 3D view and the STEP exports draw the board in it, with the silk ink a fab prints on that mask (black on white).',
+      inputSchema: { mask: z.enum(Object.keys(MASKS) as [keyof typeof MASKS, ...(keyof typeof MASKS)[]]).describe('Solder mask colour') },
+    },
+    ({ mask }) => applyAndReport(ctx, { op: 'setBoardMeta', mask }, () => `Solder mask ${mask}`),
+  );
+
+  server.registerTool(
+    'set_silk_labels',
+    {
+      description:
+        'Turn the component reference-designator labels (R12, C25…) on the silkscreen on or off for the whole board. Off is for boards too dense for labels: they are left out of the Gerber legend, renders, STEP and the silk-over-pad check, while the BOM and pick-and-place files still list every refdes. Footprint outline silk is unaffected. Default: on.',
+      inputSchema: {
+        show: z.boolean().describe('true prints the labels (the default), false leaves them off'),
+      },
+    },
+    ({ show }) => {
+      const op: Op = { op: 'setSilkRefdes', show };
+      return applyAndReport(ctx, op, () => `Component labels on the silkscreen: ${show ? 'on' : 'off'}`);
     },
   );
 
@@ -771,10 +1067,10 @@ export function createMcpServer(ctx: McpContext): McpServer {
         layer: layerIdSchema.describe('Copper layer for this zone'),
         net: z.string().describe('Net name this zone pours copper for'),
         polygon: z.array(pointSchema).min(3).describe('Zone outline vertices in mm'),
-        clearance: z.number().describe('Clearance from other copper in mm'),
-        minWidth: z.number().describe('Minimum copper width in mm'),
-        thermalGap: z.number().describe('Thermal relief gap in mm'),
-        thermalSpokeWidth: z.number().describe('Thermal relief spoke width in mm'),
+        clearance: z.number().positive().describe('Clearance from other copper in mm'),
+        minWidth: z.number().positive().describe('Minimum copper width in mm'),
+        thermalGap: z.number().nonnegative().describe('Thermal relief gap in mm'),
+        thermalSpokeWidth: z.number().positive().describe('Thermal relief spoke width in mm'),
       },
     },
     ({ layer, net, polygon, clearance, minWidth, thermalGap, thermalSpokeWidth }) => {
@@ -795,12 +1091,12 @@ export function createMcpServer(ctx: McpContext): McpServer {
     'add_mounting_hole',
     {
       description:
-        'Add a mounting hole. Provide slotLength (> drill) to mill a slot (G85) instead of a round hole -- e.g. a slot to pass a display flex cable through the board.',
+        'Add a mounting hole. Provide slotLength (> drill) to mill a slot (G85) instead of a round hole -- e.g. a slot to pass a display flex cable through the board. Provide countersink to cut a cone for a flat-head screw into one face of a round hole: it is drawn in 2D and 3D, cut into the STEP board, kept clear of pour copper, and run_drc flags copper or a courtyard in it. To change or countersink an existing hole, remove_item it (ids are listed by get_board_state) and add it again.',
       inputSchema: {
         x: z.number().describe('X position in mm'),
         y: z.number().describe('Y position in mm'),
-        drill: z.number().describe('Drill diameter in mm (the slot swept width)'),
-        padDiameter: z.number().describe('Pad/annular ring diameter in mm (>= drill)'),
+        drill: z.number().positive().describe('Drill diameter in mm (the slot swept width)'),
+        padDiameter: z.number().positive().describe('Pad/annular ring diameter in mm (>= drill)'),
         plated: z.boolean().optional().describe('Plated (copper-lined) hole (default true)'),
         slotLength: z
           .number()
@@ -810,9 +1106,17 @@ export function createMcpServer(ctx: McpContext): McpServer {
           .number()
           .optional()
           .describe('Slot long-axis orientation in degrees CCW (0 = along +x). Default 0.'),
+        countersink: z
+          .object({
+            diameter: z.number().positive().describe('Diameter across the cone at the board face in mm (> drill)'),
+            angle: z.number().optional().describe('Included angle of the cone in degrees (default 90)'),
+            side: z.enum(['top', 'bottom']).describe('Board face the cone is cut into'),
+          })
+          .optional()
+          .describe('Countersink for a flat-head screw. Round holes only; the cone must be shallower than the board.'),
       },
     },
-    ({ x, y, drill, padDiameter, plated, slotLength, rotation }) => {
+    ({ x, y, drill, padDiameter, plated, slotLength, rotation, countersink }) => {
       if (padDiameter < drill) {
         return errorResult(`padDiameter (${padDiameter}) must be >= drill (${drill})`);
       }
@@ -826,9 +1130,17 @@ export function createMcpServer(ctx: McpContext): McpServer {
         plated: plated ?? true,
         ...(slotLength !== undefined ? { slotLength } : {}),
         ...(rotation !== undefined ? { rotation } : {}),
+        ...(countersink ? { countersink } : {}),
       };
+      // The addHole op refuses a countersink that cannot be cut (countersinkError).
       const op: Op = { op: 'addHole', hole };
-      return applyAndReport(ctx, op, (result) => `Added mounting hole ${result.createdIds[0]} at (${fmt(x)}, ${fmt(y)})`);
+      return applyAndReport(
+        ctx,
+        op,
+        (result) =>
+          `Added mounting hole ${result.createdIds[0]} at (${fmt(x)}, ${fmt(y)})` +
+          (countersink ? `, ${describeCountersink(countersink)}` : ''),
+      );
     },
   );
 
@@ -840,8 +1152,8 @@ export function createMcpServer(ctx: McpContext): McpServer {
         layer: z.enum(['F.Silk', 'B.Silk']).describe('Silkscreen layer'),
         x: z.number().describe('X position in mm'),
         y: z.number().describe('Y position in mm'),
-        text: z.string().describe('Text content'),
-        height: z.number().describe('Text height in mm'),
+        text: z.string().min(1).describe('Text content'),
+        height: z.number().positive().describe('Text height in mm'),
         rotation: z.number().optional().describe('Rotation in degrees CCW (default 0)'),
       },
     },
@@ -861,7 +1173,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
     'add_silk_line',
     {
       description:
-        'Add silkscreen line(s) for mechanical reference outlines (e.g. the display glass or FPC-tail footprint drawn on the legend layer). Provide either a single segment (start + end) or a `polyline` of >= 2 points, which is drawn as connected segments (N-1 lines) in a single call -- one call per outline instead of one per edge.',
+        'Add silkscreen line(s) for mechanical reference outlines (e.g. the display glass or FPC-tail footprint drawn on the legend layer). Provide either a single segment (start + end, a loose silk line) or a `polyline` of >= 3 points, which becomes ONE silk group of connected segments that moves/scales/deletes as a unit (see edit_silk_group).',
       inputSchema: {
         layer: z.enum(['F.Silk', 'B.Silk']).describe('Silkscreen layer'),
         start: silkPointSchema.optional().describe('Segment start {x,y} in mm (single-segment form)'),
@@ -870,10 +1182,11 @@ export function createMcpServer(ctx: McpContext): McpServer {
           .array(silkPointSchema)
           .optional()
           .describe('Ordered points {x,y} in mm; creates N-1 connected segments (reference-outline form)'),
-        width: z.number().optional().describe('Line width in mm (default 0.15)'),
+        width: z.number().positive().optional().describe('Line width in mm (default 0.15)'),
+        name: z.string().optional().describe('Group name for a polyline outline (default "Outline")'),
       },
     },
-    ({ layer, start, end, polyline, width }) => {
+    ({ layer, start, end, polyline, width, name }) => {
       const w = width ?? 0.15;
       let points: Point[];
       if (polyline !== undefined) {
@@ -890,23 +1203,188 @@ export function createMcpServer(ctx: McpContext): McpServer {
         }
         points = [start, end];
       }
-      // Each segment is its own removable SilkLine; apply them in sequence so
-      // the polyline form returns every created id in one tool call.
-      const ids: string[] = [];
-      for (let i = 0; i < points.length - 1; i++) {
-        const line: Omit<SilkLine, 'id'> = { layer, start: points[i], end: points[i + 1], width: w };
-        const result = ctx.doc.apply({ op: 'addSilkLine', line });
-        if (!result.ok) return errorResult((result as OpError).error);
-        ids.push(result.createdIds[0]);
+      if (points.length === 2) {
+        const line: Omit<SilkLine, 'id'> = { layer, start: points[0]!, end: points[1]!, width: w };
+        return applyAndReport(ctx, { op: 'addSilkLine', line }, (result) => `Added silk line ${result.createdIds[0]} on ${layer}`);
       }
-      return textResult(`Added ${ids.length} silk line${ids.length === 1 ? '' : 's'} on ${layer}: ${ids.join(', ')}`);
+      // A polyline is one shape: store it as a silk group so it moves,
+      // scales and deletes as a unit (one undo step, one id).
+      const lines = points.slice(0, -1).map((p, i) => ({ start: p, end: points[i + 1]!, width: w }));
+      const local = localizeSilkContents({ fills: [], lines, texts: [] });
+      const group: Omit<SilkGroup, 'id'> = {
+        name: name?.trim() || 'Outline',
+        layer,
+        rotation: 0,
+        scale: 1,
+        ...local,
+      };
+      return applyAndReport(
+        ctx,
+        { op: 'addSilkGroup', group },
+        (result) => `Added silk outline group ${result.createdIds[0]} (${lines.length} segments) on ${layer}`,
+      );
     },
+  );
+
+  const textEditSchema = z.object({
+    index: z.number().int().min(0).describe('Index of the text inside the group (see get_board_state)'),
+    text: z.string().min(1).optional().describe('New text'),
+    height: z.number().positive().optional().describe('New text height in mm, in the group\'s local (unscaled) frame'),
+    rotation: z.number().optional().describe('New local rotation in degrees CCW'),
+  });
+
+  server.registerTool(
+    'add_silk_graphic',
+    {
+      description:
+        'Import vector artwork (SVG) onto a silkscreen layer as ONE editable silk group: filled shapes become real filled regions in the Gerber legend (no hatching), strokes become lines. The group can then be moved/resized/rotated/mirrored with edit_silk_group or by dragging in the UI. Give the SVG as a file path (svgPath, relative to the project directory) or inline markup (svg). Size it with width OR height in mm (aspect ratio kept; default height 10). Text in the SVG must be converted to outlines first; white shapes are treated as background and dropped.',
+      inputSchema: {
+        layer: z.enum(['F.Silk', 'B.Silk']).describe('Silkscreen layer'),
+        svgPath: z.string().optional().describe('Path to an .svg file (absolute, or relative to the project directory)'),
+        svg: z.string().optional().describe('Inline SVG markup (alternative to svgPath)'),
+        x: z.number().describe('Centre X of the artwork in mm'),
+        y: z.number().describe('Centre Y of the artwork in mm'),
+        width: z.number().positive().optional().describe('Artwork width in mm (aspect kept)'),
+        height: z.number().positive().optional().describe('Artwork height in mm (aspect kept; default 10 when width is not given)'),
+        rotation: z.number().optional().describe('Rotation in degrees CCW (default 0)'),
+        mirror: z.boolean().optional().describe('Mirror horizontally (e.g. art meant to read correctly from the back)'),
+        name: z.string().optional().describe('Group name (default: the file name, or "Graphic")'),
+        tolerance: z.number().positive().optional().describe('Curve simplification tolerance in mm (default 0.01)'),
+      },
+    },
+    async ({ layer, svgPath, svg, x, y, width, height, rotation, mirror, name, tolerance }) => {
+      if ((svgPath === undefined) === (svg === undefined)) return errorResult('Provide exactly one of svgPath or svg');
+      let src: string;
+      let defaultName = 'Graphic';
+      if (svgPath !== undefined) {
+        const abs = resolve(isAbsolute(svgPath) ? svgPath : join(ctx.projectDir, svgPath));
+        try {
+          src = await readFile(abs, 'utf8');
+        } catch (err) {
+          return errorResult(`Could not read "${abs}": ${err instanceof Error ? err.message : String(err)}`);
+        }
+        defaultName = abs.split(sep).pop()!.replace(/\.svg$/i, '');
+      } else src = svg!;
+      let art: ReturnType<typeof svgToSilk>;
+      try {
+        art = svgToSilk(src, { width, height, tolerance });
+      } catch (err) {
+        return errorResult(`SVG import failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      const group: Omit<SilkGroup, 'id'> = {
+        name: name?.trim() || defaultName,
+        layer,
+        at: { x, y },
+        rotation: rotation ?? 0,
+        scale: 1,
+        ...(mirror ? { mirror: true } : {}),
+        fills: art.fills,
+        lines: art.lines,
+        texts: [],
+      };
+      const warn = art.warnings.length ? `\nWarnings:\n${art.warnings.map((w) => `- ${w}`).join('\n')}` : '';
+      return applyAndReport(
+        ctx,
+        { op: 'addSilkGroup', group },
+        (result) =>
+          `Added silk graphic ${result.createdIds[0]} "${group.name}" on ${layer}: ${fmt(art.width)} x ${fmt(art.height)} mm, ` +
+          `${art.fills.length} filled shape(s), ${art.lines.length} line(s), centred at (${fmt(x)}, ${fmt(y)}).${warn}\n` +
+          'Run run_drc to check it against pads.',
+      );
+    },
+  );
+
+  server.registerTool(
+    'edit_silk_group',
+    {
+      description:
+        'Move, resize, rotate, mirror, rename, re-layer a silk group, or change the text inside it. Position (x, y) is the centre of the group\'s bounding box. Resize with width OR height in mm (aspect ratio locked, about the centre) or with an absolute scale factor. Rotation is absolute (degrees CCW, about the centre). Use textEdits to change a text item by index (see get_board_state for the list).',
+      inputSchema: {
+        id: z.string().describe('Silk group id'),
+        x: z.number().optional().describe('New centre X in mm'),
+        y: z.number().optional().describe('New centre Y in mm'),
+        width: z.number().positive().optional().describe('New bounding-box width in mm (aspect kept)'),
+        height: z.number().positive().optional().describe('New bounding-box height in mm (aspect kept)'),
+        scale: z.number().positive().optional().describe('New absolute scale factor (1 = as imported)'),
+        rotation: z.number().optional().describe('New rotation in degrees CCW'),
+        mirror: z.boolean().optional().describe('Mirror horizontally'),
+        layer: z.enum(['F.Silk', 'B.Silk']).optional().describe('Move the group to the other silk layer'),
+        name: z.string().optional().describe('New name'),
+        textEdits: z.array(textEditSchema).optional().describe('Changes to text items inside the group'),
+      },
+    },
+    ({ id, x, y, width, height, scale, rotation, mirror, layer, name, textEdits }) => {
+      const board = ctx.doc.board;
+      let g = (board.silkGroups ?? []).find((s) => s.id === id);
+      if (!g) return errorResult(`No silk group with id "${id}"`);
+      if ([width, height, scale].filter((v) => v !== undefined).length > 1) {
+        return errorResult('Give at most one of width, height, scale');
+      }
+      const center = silkGroupCenter(g);
+      const step = (t: Pick<SilkGroup, 'at' | 'rotation' | 'scale' | 'mirror'>): void => {
+        g = { ...g!, ...t };
+      };
+      const size = silkGroupSize(g);
+      if (width !== undefined) step(rescaleSilkGroupAboutCenter(g, (g.scale * width) / size.width));
+      if (height !== undefined) step(rescaleSilkGroupAboutCenter(g, (g.scale * height) / size.height));
+      if (scale !== undefined) step(rescaleSilkGroupAboutCenter(g, scale));
+      if (mirror !== undefined && mirror !== !!g.mirror) step(setSilkGroupMirror(g, mirror));
+      if (rotation !== undefined) step(setSilkGroupRotation(g, rotation));
+      step(centerSilkGroupAt(g, { x: x ?? center.x, y: y ?? center.y }));
+      const patch: Partial<Omit<SilkGroup, 'id'>> = { at: g.at, rotation: g.rotation, scale: g.scale };
+      if (g.mirror !== undefined) patch.mirror = g.mirror;
+      if (layer !== undefined) patch.layer = layer;
+      if (name !== undefined) patch.name = name;
+      if (textEdits?.length) {
+        const texts = g.texts.map((t) => ({ ...t }));
+        for (const e of textEdits) {
+          const t = texts[e.index];
+          if (!t) return errorResult(`Group "${id}" has no text at index ${e.index} (it has ${texts.length})`);
+          if (e.text !== undefined) t.text = e.text;
+          if (e.height !== undefined) t.height = e.height;
+          if (e.rotation !== undefined) t.rotation = e.rotation;
+        }
+        patch.texts = texts;
+      }
+      return applyAndReport(ctx, { op: 'editSilkGroup', id, group: patch }, (result) => {
+        const updated = (result.board.silkGroups ?? []).find((s) => s.id === id)!;
+        return `Updated ${describeSilkGroup(updated)}`;
+      });
+    },
+  );
+
+  server.registerTool(
+    'group_silk',
+    {
+      description:
+        'Combine loose silk text, silk lines and/or existing silk groups (all on the same layer) into ONE new silk group that moves/resizes/rotates as a unit. Grouping groups flattens them into the new group.',
+      inputSchema: {
+        ids: z.array(z.string()).min(1).describe('Ids of silk texts, silk lines and/or silk groups'),
+        name: z.string().optional().describe('Name for the new group'),
+      },
+    },
+    ({ ids, name }) =>
+      applyAndReport(ctx, { op: 'groupSilk', ids, ...(name ? { name } : {}) }, (result) => {
+        const g = (result.board.silkGroups ?? []).find((s) => s.id === result.createdIds[0])!;
+        return `Grouped ${ids.length} item(s): ${describeSilkGroup(g)}`;
+      }),
+  );
+
+  server.registerTool(
+    'ungroup_silk',
+    {
+      description:
+        'Explode a silk group: its lines and texts become loose silk items at their current placement; each filled shape becomes its own single-shape group (filled art has no loose form).',
+      inputSchema: { id: z.string().describe('Silk group id') },
+    },
+    ({ id }) =>
+      applyAndReport(ctx, { op: 'ungroupSilk', id }, (result) => `Ungrouped ${id}: created ${result.createdIds.join(', ') || 'nothing'}`),
   );
 
   server.registerTool(
     'remove_item',
     {
-      description: 'Remove a keepout, zone, mounting hole, silk text, silk line, track, or via by id.',
+      description: 'Remove a keepout, zone, mounting hole, silk text, silk line, silk group, track, or via by id.',
       inputSchema: { id: z.string().describe('Item id, as returned by its creating tool') },
     },
     ({ id }) => {
@@ -924,6 +1402,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
         layer: layerIdSchema.describe('Copper layer for this track'),
         width: z
           .number()
+          .positive()
           .optional()
           .describe("Track width in mm (default: the net's class trackWidth)"),
         net: z.string().describe('Net name this track belongs to (must already exist)'),
@@ -958,9 +1437,14 @@ export function createMcpServer(ctx: McpContext): McpServer {
         x: z.number().describe('X position in mm'),
         y: z.number().describe('Y position in mm'),
         net: z.string().describe('Net name this via belongs to (must already exist)'),
-        drill: z.number().optional().describe("Via drill diameter in mm (default: the net's class viaDrill)"),
+        drill: z
+          .number()
+          .positive()
+          .optional()
+          .describe("Via drill diameter in mm (default: the net's class viaDrill)"),
         diameter: z
           .number()
+          .positive()
           .optional()
           .describe("Via pad diameter in mm (default: the net's class viaDiameter)"),
       },
@@ -1003,7 +1487,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
     'run_drc',
     {
       description:
-        'Run design rule checks (DRC) against the current board using the fab ruleset matching its layer count (JLCPCB 2/4/6-layer capabilities). Copper zones are filled on a working copy first, so the check sees exactly what export_fab gates on. Checks clearance, track width, drill/annular/via-diameter minimums, copper-to-edge, keepouts, hole-to-hole spacing, courtyard overlap, silk-over-pad, unconnected nets, and outline issues. Also checks live JLCPCB assembly stock for every placed part: a part with less stock than the board needs is a gating stock-out violation, while low-stock (<100 boards buildable) and unknown-stock findings are reported as non-gating advisories (set FLAMINGO_STOCK_CHECK=off to skip). Returns a report of violations (an empty report means the board is DRC-clean) -- violations are reported as data, not a tool error.',
+        'Run design rule checks (DRC) against the current board using the fab ruleset matching its layer count (JLCPCB 2/4/6-layer capabilities). Copper zones are filled on a working copy first, so the check sees exactly what export_fab gates on. Checks clearance, track width, drill/annular/via-diameter minimums, copper-to-edge, keepouts, hole-to-hole spacing, countersinks (copper or a courtyard in the cut; a cone deeper than the board), courtyard overlap, silk-over-pad (silk text on a pad), unconnected nets, and outline issues. Silk text that only reaches the 0.15mm clearance around a pad, where silk is trimmed, is a non-gating silk-near-pad advisory. Also checks live JLCPCB assembly stock for every placed part: a part with less stock than the board needs is a gating stock-out violation, while low-stock (<100 boards buildable) and unknown-stock findings are reported as non-gating advisories (set FLAMINGO_STOCK_CHECK=off to skip). Returns a report of violations (an empty report means the board is DRC-clean) -- violations are reported as data, not a tool error.',
       inputSchema: {},
     },
     async () => {
@@ -1094,14 +1578,18 @@ export function createMcpServer(ctx: McpContext): McpServer {
           .positive()
           .optional()
           .describe('Max autorouter passes (default 20)'),
+        keepExisting: z
+          .boolean()
+          .optional()
+          .describe('With nets: keep those nets\' existing tracks/vias (hand-placed fanout) as protected copper instead of unrouting them first'),
       },
     },
-    async ({ nets, passes }) => {
+    async ({ nets, passes, keepExisting }) => {
       try {
         const result = await runAutorouteBroadcast(
           ctx.doc,
           ctx.route,
-          { nets, passes },
+          { nets, passes, keepExisting },
           (status) => ctx.doc.emitRouteStatus(status),
         );
         return textResult(formatAutorouteSummary(result));
@@ -1115,7 +1603,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
     'export_fab',
     {
       description:
-        'Export the fabrication fileset for JLCPCB: gerbers.zip (Gerber X2 + Excellon drills), bom.csv, cpl.csv, plus a bonus board.render.svg reference image. Runs DRC first and refuses to export (isError) if it finds unwaived violations -- pass waiveDrc:true to export anyway. Defaults outDir to "<directory of the current board file>/fab".',
+        'Export the fabrication fileset for JLCPCB: gerbers.zip (Gerber X2 + Excellon drills), bom.csv, cpl.csv, plus a bonus board.render.svg reference image. Countersinks are NOT in the drill files (Excellon cannot express them): a countersunk hole is drilled plain, and the countersinks are listed in the reply and in "<board>-countersinks.txt" inside gerbers.zip to pass on to the board house. Runs DRC first and refuses to export (isError) if it finds unwaived violations -- pass waiveDrc:true to export anyway. Defaults outDir to "<directory of the current board file>/fab".',
       inputSchema: {
         outDir: z
           .string()
@@ -1156,6 +1644,8 @@ export function createMcpServer(ctx: McpContext): McpServer {
       }
       const advisoryBlock = formatStockAdvisories(advisories);
       if (advisoryBlock) lines.push(advisoryBlock.trimStart());
+      const csNote = countersinkNote(board);
+      if (csNote) lines.push('', csNote.trimEnd());
       return textResult(lines.join('\n'));
     },
   );
@@ -1164,7 +1654,7 @@ export function createMcpServer(ctx: McpContext): McpServer {
     'export_step',
     {
       description:
-        'Export the board as a STEP file for mechanical CAD: the board outline extruded 1.6mm with every drill/slot cut through, plus one named body per component (courtyard box at a per-package height). Faceted B-rep, millimetres.',
+        'Export the board as a STEP file for mechanical CAD: the board outline extruded 1.6mm with every drill/slot cut through and every countersink cut as a cone, plus one named body per component (courtyard box at a per-package height). Faceted B-rep, millimetres.',
       inputSchema: {
         outDir: z
           .string()
@@ -1183,6 +1673,43 @@ export function createMcpServer(ctx: McpContext): McpServer {
         return errorResult(`export_step failed: ${err instanceof Error ? err.message : String(err)}`);
       }
       return textResult(`Wrote ${path}`);
+    },
+  );
+
+  server.registerTool(
+    'export_schematic',
+    {
+      description:
+        'Draw a schematic of the board for documentation and write it as "<board>-schematic.svg" (vector, true scale) plus a PNG. The schematic is generated from the board netlist, there is nothing to draw by hand: parts with three or more pins are blocks with their library symbol and a net label, ground symbol or supply bar on every pin; two-pin parts (R, C, L, D...) are drawn as wired circuits under the block they belong to; nets with the same name are connected. Net names and each part\'s value and role are printed, so name nets and fill in roles before exporting. The reply says which parts had no library symbol and were drawn as a generic box.',
+      inputSchema: {
+        outDir: z
+          .string()
+          .optional()
+          .describe('Directory to write into (defaults to "<board dir>/fab"). Absolute, or relative to the project directory.'),
+        png: z.boolean().optional().describe('Also write the PNG (default true)'),
+      },
+    },
+    async ({ outDir, png }) => {
+      const board = ctx.doc.board;
+      if (board.components.length === 0) return errorResult('export_schematic: the board has no components');
+      const targetDir = resolveFabOutDir(ctx, outDir);
+      const base = join(targetDir, schematicFileBase(board.name));
+      const written: string[] = [];
+      let summary: string[];
+      try {
+        const result = await boardSchematic(board, symbolLoader(ctx));
+        await mkdir(targetDir, { recursive: true });
+        await writeFile(`${base}.svg`, result.svg, 'utf8');
+        written.push(`${base}.svg`);
+        if (png !== false) {
+          await writeFile(`${base}.png`, schematicPng(result));
+          written.push(`${base}.png`);
+        }
+        summary = schematicSummary(board, result.schematic);
+      } catch (err) {
+        return errorResult(`export_schematic failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return textResult([`Wrote ${written.join(' and ')}`, ...summary].join('\n'));
     },
   );
 
@@ -1206,18 +1733,18 @@ export function createMcpServer(ctx: McpContext): McpServer {
       },
     },
     ({ layers, region, highlightNet, widthPx, showRatsnest, showDrc }): CallToolResult => {
-      // Fill zones (working copy) before counting: renderPNG fills internally
-      // for the overlay, so counting on the raw board would report phantom
-      // zone-outline violations/ratlines that the image doesn't show.
-      const board =
-        ctx.doc.board.zones.some((z) => !z.fill) ? fillAllZones(ctx.doc.board) : ctx.doc.board;
-      const png = renderPNG(board, { layers, region, highlightNet, widthPx, showRatsnest, showDrc });
+      const { png, drcCount, ratlineCount } = renderPNGDetailed(ctx.doc.board, {
+        layers,
+        region,
+        highlightNet,
+        widthPx,
+        showRatsnest,
+        showDrc,
+      });
       const { width, height } = pngDimensions(png);
 
-      const drcCount = showDrc === false ? 0 : runDRC(board).length;
-      const ratCount = showRatsnest === false ? 0 : ratsnest(board).length;
       const layerStr = layers && layers.length > 0 ? layers.join(',') : 'all layers';
-      const summary = `${width}x${height}px, layers: ${layerStr}, ${drcCount} DRC marker(s), ${ratCount} ratline(s)`;
+      const summary = `${width}x${height}px, layers: ${layerStr}, ${drcCount} DRC marker(s), ${ratlineCount} ratline(s)`;
 
       return {
         content: [

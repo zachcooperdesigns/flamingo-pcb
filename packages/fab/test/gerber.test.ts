@@ -13,7 +13,7 @@ import {
   RULESETS,
 } from '@flamingo/engine';
 import type { Board, Point } from '@flamingo/engine';
-import { generateGerbers, buildDrills } from '../src/gerber.js';
+import { generateGerbers, buildDrills, countersinkNote } from '../src/gerber.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -109,6 +109,15 @@ describe('generateGerbers', () => {
     expect((gtl.match(/D03\*/g) ?? []).length).toBe(1);
   });
 
+  it('skips stencil paste on an SMD pad flagged paste: false, keeps its mask opening', () => {
+    const b = oneTrackOnePad();
+    const flashes = (f: string) => (generateGerbers(b).files.get(f)!.match(/D03\*/g) ?? []).length;
+    expect(flashes('t1.GTP')).toBe(1);
+    b.components[0].footprint.pads[0].paste = false;
+    expect(flashes('t1.GTP')).toBe(0);
+    expect(flashes('t1.GTS')).toBe(1);
+  });
+
   it('dedupes apertures across identical-width tracks', () => {
     const b = oneTrackOnePad();
     b.tracks.push({
@@ -187,6 +196,24 @@ describe('buildDrills', () => {
     expect(d.plated).toContain('T2C0.800');
     // three plated holes total
     expect((d.plated!.match(/^X/gm) ?? []).length).toBe(3);
+  });
+
+  it('drills a countersunk hole as its plain drill and lists the countersink in a note', () => {
+    const plain = drillBoard();
+    const sunk = drillBoard();
+    sunk.holes[0]!.countersink = { diameter: 6, angle: 82, side: 'bottom' };
+    expect(buildDrills(sunk)).toEqual(buildDrills(plain));
+
+    expect(countersinkNote(plain)).toBeNull();
+    expect([...generateGerbers(plain).files.keys()].some((f) => f.includes('countersink'))).toBe(false);
+
+    const files = generateGerbers(sunk).files;
+    const note = files.get(`${sunk.name}-countersinks.txt`)!;
+    expect(note).toBe(countersinkNote(sunk));
+    expect(note).toContain('NOT in the drill files');
+    expect(note).toContain('X1.000 Y1.000  drill 3.2mm non-plated  countersink 6mm x 82 deg included angle, BOTTOM face');
+    // Every Gerber layer is the same with or without the countersink.
+    for (const [name, content] of generateGerbers(plain).files) expect(files.get(name)).toBe(content);
   });
 
   it('builds an NPTH file for the unplated mounting hole only', () => {
@@ -337,13 +364,24 @@ describe('generateGerbers - silk text (legend)', () => {
     expect(bot.map(String)).not.toEqual(top.map(String));
   });
 
+  it('clips silk back from exposed pads with clear-polarity regions after all ink', () => {
+    const b = oneTrackOnePad();
+    const gto = generateGerbers(b).files.get('t1.GTO')!;
+    assertGerberParses(gto);
+    const [ink, clip] = gto.split('%LPC*%');
+    expect(clip).toBeDefined();
+    expect(clip).toContain('G36*'); // a region per pad
+    expect(ink).not.toContain('%LPC*%');
+  });
+
   it('strokes the refdes label at the shared componentLabelPlacement anchor (below the body)', () => {
     const b = oneTrackOnePad(); // R1 at (5,5): pad box x 4.5..5.5, y 4.7..5.3
     const lp = componentLabelPlacement(b, b.components[0]);
     expect(lp.position).toBe('below');
     const gto = generateGerbers(b).files.get('t1.GTO')!;
     assertGerberParses(gto);
-    const pts = drawCoords(gto);
+    // Ink only: the pad-clearance clip regions follow the first %LPC*%.
+    const pts = drawCoords(gto.split('%LPC*%')[0]!);
     expect(pts.length).toBeGreaterThan(0);
     // Glyph ink spans exactly [at.y - h/2, at.y + h/2] vertically ('R','1' are
     // full cap-height glyphs) and stays within the label's advance width.
@@ -628,5 +666,75 @@ describe('generateGerbers - demo board integration', () => {
       if (name.endsWith('.DRL')) assertDrillParses(content);
       else assertGerberParses(content);
     }
+  });
+});
+
+describe('generateGerbers - zone island ordering', () => {
+  it('emits an island nested in another polygon\'s hole AFTER that hole (LPC clears earlier regions)', () => {
+    const b = newBoard('isl', 2);
+    const sq = (x0: number, y0: number, x1: number, y1: number, ccw: boolean): Point[] => {
+      const r = [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }];
+      return ccw ? r : r.reverse();
+    };
+    // Pre-filled zone: island (small outer) listed FIRST, then the big outer with
+    // a hole that encloses the island -- the order zonefill may hand us.
+    b.zones.push({
+      id: 'z', layer: 'F.Cu', net: 'GND', polygon: sq(0, 0, 10, 10, true), clearance: 0.2, minWidth: 0.2,
+      thermal: { gap: 0.2, spokeWidth: 0.3 },
+      fill: [sq(4, 4, 6, 6, true), sq(0, 0, 10, 10, true), sq(3, 3, 7, 7, false)],
+    });
+    const gtl = generateGerbers(b).files.get('isl.GTL')!;
+    const regions = gtl.split('G36*').slice(1).map((s) => s.split('G37*')[0]);
+    const polarityBefore = (i: number): string => {
+      const head = gtl.split('G36*').slice(0, i + 1).join('G36*');
+      return head.lastIndexOf('%LPC*%') > head.lastIndexOf('%LPD*%') ? 'C' : 'D';
+    };
+    const kinds = regions.map((_, i) => polarityBefore(i));
+    // big outer (D), its hole (C), then the island (D) -- never island before hole
+    expect(kinds).toEqual(['D', 'C', 'D']);
+    expect(regions[2]).toContain('X4000000Y4000000');
+    assertGerberParses(gtl);
+  });
+});
+
+describe('generateGerbers - silk groups', () => {
+  it('emits group art as filled regions (holes clear) before stroked silk, and parses', () => {
+    const b = newBoard('art', 2);
+    const sq = (h: number): Point[] => [
+      { x: -h, y: -h },
+      { x: h, y: -h },
+      { x: h, y: h },
+      { x: -h, y: h },
+    ];
+    b.silk.push({ id: 'T', layer: 'F.Silk', at: { x: 0, y: 0 }, text: 'A', height: 1, rotation: 0 });
+    b.silkGroups = [
+      {
+        id: 'G',
+        name: 'logo',
+        layer: 'F.Silk',
+        at: { x: 10, y: 10 },
+        rotation: 0,
+        scale: 2,
+        fills: [[sq(2), sq(1)]],
+        lines: [{ start: { x: -2, y: -3 }, end: { x: 2, y: -3 }, width: 0.1 }],
+        texts: [{ text: 'B', at: { x: 0, y: 3 }, height: 1, rotation: 0 }],
+      },
+    ];
+    const { files } = generateGerbers(b);
+    const gto = [...files.entries()].find(([n]) => n.endsWith('.GTO'))![1];
+    assertGerberParses(gto);
+    const body = gto.split('\n');
+    const regions = body.filter((l) => l === 'G36*').length;
+    expect(regions).toBe(2); // outer + hole
+    const firstRegion = body.indexOf('G36*');
+    const clear = body.indexOf('%LPC*%');
+    const lastDark = body.lastIndexOf('%LPD*%');
+    expect(clear).toBeGreaterThan(firstRegion); // the hole is cleared after the solid
+    expect(lastDark).toBeGreaterThan(clear); // and polarity returns to dark before strokes
+    // Group transform applied: the solid's 4x4 square scaled by 2 lands at 10±4.
+    expect(gto).toContain('X6000000Y6000000D02*');
+    // B.Silk legend is untouched by an F.Silk group.
+    const gbo = [...files.entries()].find(([n]) => n.endsWith('.GBO'))![1];
+    expect(gbo).not.toContain('G36*');
   });
 });

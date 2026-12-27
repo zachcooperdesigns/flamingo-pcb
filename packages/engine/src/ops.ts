@@ -10,12 +10,15 @@ import type {
   SilkText,
   Dimension,
   SilkLine,
+  SilkGroup,
   Track,
   Via,
   Zone,
 } from './types.js';
-import { copperLayersOf, isCopper } from './layers.js';
+import { boardThickness, copperLayersOf, isCopper, MASKS } from './layers.js';
+import { countersinkError } from './geometry.js';
 import { widenTracks } from './widen.js';
+import { localizeSilkContents, silkGroupWorldContents, type WorldSilkContents } from './silkgroup.js';
 
 /**
  * Discriminated union of all board-mutating operations.
@@ -36,17 +39,35 @@ export type Op =
   | { op: 'moveComponent'; refdes: string; at?: Point; rotation?: number; side?: 'top' | 'bottom' }
   | { op: 'moveComponents'; moves: Array<{ refdes: string; at: Point }> }
   | { op: 'setComponentFields'; refdes: string; fields: Partial<ComponentInst['fields']> }
+  /** Set (or, with `label` omitted, clear) the refdes silk label override. */
+  | { op: 'setComponentLabel'; refdes: string; label?: ComponentInst['label'] }
+  /** Hide / show the component's footprint silk items. */
+  | { op: 'setComponentSilk'; refdes: string; hidden: boolean }
+  | { op: 'setComponentModel'; refdes: string; model?: ComponentInst['model'] }
+  /** Set the degrees added to the part's CPL rotation; 0 or omitted clears it. Never moves the part. */
+  | { op: 'setCplRotationOffset'; refdes: string; offset?: number }
+  /** Stencil paste override for every pad numbered `pad`; `paste` omitted restores the default. */
+  | { op: 'setPadPaste'; refdes: string; pad: string; paste?: boolean }
   | { op: 'editHole'; id: string; hole: Partial<Omit<MountingHole, 'id'>> }
   | { op: 'editKeepout'; id: string; keepout: Partial<Omit<Keepout, 'id'>> }
   | { op: 'editZone'; id: string; zone: Partial<Omit<Zone, 'id' | 'fill'>> }
   | { op: 'removeComponent'; refdes: string }
   | { op: 'setOutline'; outline: PathSeg[] }
+  | { op: 'setSilkRefdes'; show: boolean }
   | { op: 'addKeepout'; keepout: Omit<Keepout, 'id'> }
   | { op: 'addZone'; zone: Omit<Zone, 'id' | 'fill'> }
   | { op: 'addHole'; hole: Omit<MountingHole, 'id'> }
   | { op: 'addSilkText'; text: Omit<SilkText, 'id'> }
   | { op: 'editSilkText'; id: string; text: Partial<Omit<SilkText, 'id'>> }
   | { op: 'addSilkLine'; line: Omit<SilkLine, 'id'> }
+  /** Add an editable silk graphic (artwork in its local frame + transform). */
+  | { op: 'addSilkGroup'; group: Omit<SilkGroup, 'id'> }
+  /** Patch a silk group: transform, name, layer, or its contents (e.g. `texts` to change a label). */
+  | { op: 'editSilkGroup'; id: string; group: Partial<Omit<SilkGroup, 'id'>> }
+  /** Combine loose silk text/lines and/or existing groups (same layer) into one new group. */
+  | { op: 'groupSilk'; ids: string[]; name?: string }
+  /** Explode a group: lines and texts become loose items; each filled shape becomes its own group. */
+  | { op: 'ungroupSilk'; id: string }
   | { op: 'addDimension'; dimension: Omit<Dimension, 'id'> }
   | { op: 'removeItem'; id: string }
   | { op: 'connectPins'; net: string; pins: string[] }
@@ -61,7 +82,7 @@ export type Op =
   | { op: 'transaction'; ops: Op[] }
   | { op: 'unroute'; net?: string }
   | { op: 'widenTracks'; nets?: string[] }
-  | { op: 'setBoardMeta'; name?: string; copperLayers?: 2 | 4 | 6 };
+  | { op: 'setBoardMeta'; name?: string; copperLayers?: 2 | 4 | 6; thickness?: number; mask?: Board['mask'] };
 
 export interface OpResult {
   ok: true;
@@ -86,6 +107,25 @@ function ok(board: Board, createdIds: string[]): OpResult {
 
 function err(error: string): OpError {
   return { ok: false, error };
+}
+
+/** Validation message for a silk group, or null when it is well-formed. */
+function validateSilkGroup(g: Omit<SilkGroup, 'id'>): string | null {
+  if (g.layer !== 'F.Silk' && g.layer !== 'B.Silk') return `silk group layer must be F.Silk or B.Silk`;
+  if (!(g.scale > 0) || !Number.isFinite(g.scale)) return 'silk group scale must be > 0';
+  if (!Number.isFinite(g.rotation) || !Number.isFinite(g.at?.x) || !Number.isFinite(g.at?.y)) {
+    return 'silk group position and rotation must be finite numbers';
+  }
+  if (!Array.isArray(g.fills) || !Array.isArray(g.lines) || !Array.isArray(g.texts)) {
+    return 'silk group needs fills, lines and texts arrays';
+  }
+  if (g.fills.length + g.lines.length + g.texts.length === 0) return 'silk group is empty';
+  for (const t of g.texts) {
+    if (typeof t.text !== 'string' || t.text.trim() === '') return 'silk group text cannot be empty';
+    if (!(t.height > 0)) return 'silk group text height must be > 0';
+  }
+  for (const l of g.lines) if (!(l.width > 0)) return 'silk group line width must be > 0';
+  return null;
 }
 
 const PIN_RE = /^([^.]+)\.([^.]+)$/;
@@ -175,6 +215,62 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
       return ok(board, createdIds);
     }
 
+    case 'setComponentLabel': {
+      const comp = board.components.find((c) => c.refdes === op.refdes);
+      if (!comp) return err(`Unknown refdes "${op.refdes}"`);
+      if (op.label === undefined) delete comp.label;
+      else comp.label = op.label;
+      return ok(board, createdIds);
+    }
+
+    case 'setComponentModel': {
+      const comp = board.components.find((c) => c.refdes === op.refdes);
+      if (!comp) return err(`Unknown refdes "${op.refdes}"`);
+      const m = op.model;
+      if (m === undefined) {
+        delete comp.model;
+        return ok(board, createdIds);
+      }
+      // The server reads this path off disk: only an .obj at or under the board's own folder.
+      if (typeof m.file !== 'string' || !/\.obj$/i.test(m.file) || /^([/\\]|[A-Za-z]:)/.test(m.file) || m.file.split(/[/\\]/).includes('..'))
+        return err(`A component model is an .obj file beside the board file (a relative path, no ".."), got "${m.file}"`);
+      const nums = [m.originMm?.x, m.originMm?.y, m.zMm, m.rotationDeg?.x, m.rotationDeg?.y, m.rotationDeg?.z];
+      if (nums.some((n) => n !== undefined && !Number.isFinite(n))) return err('A component model is placed with finite numbers');
+      comp.model = m;
+      return ok(board, createdIds);
+    }
+
+    case 'setComponentSilk': {
+      const comp = board.components.find((c) => c.refdes === op.refdes);
+      if (!comp) return err(`Unknown refdes "${op.refdes}"`);
+      if (op.hidden) comp.silk = { hidden: true };
+      else delete comp.silk;
+      return ok(board, createdIds);
+    }
+
+    case 'setCplRotationOffset': {
+      const comp = board.components.find((c) => c.refdes === op.refdes);
+      if (!comp) return err(`Unknown refdes "${op.refdes}"`);
+      const offset = op.offset ?? 0;
+      if (!Number.isFinite(offset)) return err('offset must be a finite number of degrees');
+      const norm = ((offset % 360) + 360) % 360;
+      if (norm === 0) delete comp.cplRotationOffset;
+      else comp.cplRotationOffset = norm;
+      return ok(board, createdIds);
+    }
+
+    case 'setPadPaste': {
+      const comp = board.components.find((c) => c.refdes === op.refdes);
+      if (!comp) return err(`Unknown refdes "${op.refdes}"`);
+      const pads = comp.footprint.pads.filter((p) => p.number === op.pad);
+      if (pads.length === 0) return err(`${op.refdes} has no pad "${op.pad}"`);
+      for (const pad of pads) {
+        if (op.paste === undefined) delete pad.paste;
+        else pad.paste = op.paste;
+      }
+      return ok(board, createdIds);
+    }
+
     case 'editHole': {
       const hole = board.holes.find((h) => h.id === op.id);
       if (!hole) return err(`No hole with id "${op.id}"`);
@@ -186,6 +282,10 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
         delete hole.slotLength;
         delete hole.rotation;
       }
+      // A countersink diameter of 0 (or less) means "no countersink".
+      if (hole.countersink && !(hole.countersink.diameter > 0)) delete hole.countersink;
+      const bad = countersinkError(hole, boardThickness(board));
+      if (bad) return err(bad);
       return ok(board, createdIds);
     }
 
@@ -240,6 +340,13 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
       return ok(board, createdIds);
     }
 
+    case 'setSilkRefdes': {
+      // Store only the non-default, so boards that never touch this keep their files unchanged.
+      if (op.show) delete board.silkRefdes;
+      else board.silkRefdes = false;
+      return ok(board, createdIds);
+    }
+
     case 'addKeepout': {
       const id = globalThis.crypto.randomUUID();
       const keepout: Keepout = { id, ...op.keepout };
@@ -249,6 +356,14 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
     }
 
     case 'addZone': {
+      // A pour on a missing net, or on a layer the board doesn't fab (F.Silk,
+      // In1.Cu on a 2-layer board), would be silently dropped from the Gerbers.
+      if (!board.nets.some((n) => n.name === op.zone.net)) {
+        return err(`Unknown net "${op.zone.net}"`);
+      }
+      if (!copperLayersOf(board).includes(op.zone.layer)) {
+        return err(`Layer "${op.zone.layer}" is not valid for a ${board.copperLayers}-layer board`);
+      }
       const id = globalThis.crypto.randomUUID();
       const zone: Zone = { id, ...op.zone };
       board.zones.push(zone);
@@ -259,6 +374,8 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
     case 'addHole': {
       const id = globalThis.crypto.randomUUID();
       const hole: MountingHole = { id, ...op.hole };
+      const bad = countersinkError(hole, boardThickness(board));
+      if (bad) return err(bad);
       board.holes.push(hole);
       createdIds.push(id);
       return ok(board, createdIds);
@@ -280,6 +397,93 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
       return ok(board, createdIds);
     }
 
+    case 'addSilkGroup': {
+      const bad = validateSilkGroup(op.group);
+      if (bad) return err(bad);
+      const id = globalThis.crypto.randomUUID();
+      (board.silkGroups ??= []).push({ id, ...op.group });
+      createdIds.push(id);
+      return ok(board, createdIds);
+    }
+
+    case 'editSilkGroup': {
+      const g = (board.silkGroups ?? []).find((x) => x.id === op.id);
+      if (!g) return err(`No silk group with id "${op.id}"`);
+      const next = { ...g, ...op.group, id: g.id };
+      const bad = validateSilkGroup(next);
+      if (bad) return err(bad);
+      Object.assign(g, next);
+      return ok(board, createdIds);
+    }
+
+    case 'groupSilk': {
+      const ids = [...new Set(op.ids)];
+      if (ids.length === 0) return err('groupSilk needs at least one id');
+      const contents: WorldSilkContents = { fills: [], lines: [], texts: [] };
+      let layer: SilkGroup['layer'] | undefined;
+      const take = (l: SilkGroup['layer'], id: string): string | null => {
+        if (layer && layer !== l) return `Cannot group items on different layers (${layer} and ${l}, item "${id}")`;
+        layer = l;
+        return null;
+      };
+      const groups = board.silkGroups ?? [];
+      for (const id of ids) {
+        const text = board.silk.find((x) => x.id === id);
+        const line = board.silkLines.find((x) => x.id === id);
+        const group = groups.find((x) => x.id === id);
+        const item = text ?? line ?? group;
+        if (!item) return err(`No silk text, silk line or silk group with id "${id}"`);
+        const bad = take(item.layer, id);
+        if (bad) return err(bad);
+        if (text) contents.texts.push({ at: text.at, text: text.text, height: text.height, rotation: text.rotation });
+        if (line) contents.lines.push({ start: line.start, end: line.end, width: line.width });
+        if (group) {
+          const w = silkGroupWorldContents(group);
+          contents.fills.push(...w.fills);
+          contents.lines.push(...w.lines);
+          contents.texts.push(...w.texts);
+        }
+      }
+      const idSet = new Set(ids);
+      board.silk = board.silk.filter((x) => !idSet.has(x.id));
+      board.silkLines = board.silkLines.filter((x) => !idSet.has(x.id));
+      const kept = groups.filter((x) => !idSet.has(x.id));
+      const local = localizeSilkContents(contents);
+      const id = globalThis.crypto.randomUUID();
+      const name = op.name?.trim() || `Group ${kept.length + 1}`;
+      kept.push({ id, name, layer: layer!, rotation: 0, scale: 1, ...local });
+      board.silkGroups = kept;
+      createdIds.push(id);
+      return ok(board, createdIds);
+    }
+
+    case 'ungroupSilk': {
+      const groups = board.silkGroups ?? [];
+      const idx = groups.findIndex((x) => x.id === op.id);
+      if (idx === -1) return err(`No silk group with id "${op.id}"`);
+      const g = groups[idx]!;
+      const w = silkGroupWorldContents(g);
+      groups.splice(idx, 1);
+      for (const l of w.lines) {
+        const id = globalThis.crypto.randomUUID();
+        board.silkLines.push({ id, layer: g.layer, ...l });
+        createdIds.push(id);
+      }
+      for (const t of w.texts) {
+        const id = globalThis.crypto.randomUUID();
+        board.silk.push({ id, layer: g.layer, ...t });
+        createdIds.push(id);
+      }
+      w.fills.forEach((rings, i) => {
+        const id = globalThis.crypto.randomUUID();
+        const local = localizeSilkContents({ fills: [rings], lines: [], texts: [] });
+        groups.push({ id, name: `${g.name} ${i + 1}`, layer: g.layer, rotation: 0, scale: 1, ...local });
+        createdIds.push(id);
+      });
+      board.silkGroups = groups;
+      return ok(board, createdIds);
+    }
+
     case 'addDimension': {
       const id = globalThis.crypto.randomUUID();
       const dimension: Dimension = { id, ...op.dimension };
@@ -295,6 +499,7 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
         board.holes,
         board.silk,
         board.silkLines,
+        board.silkGroups ?? [],
         board.tracks,
         board.vias,
         board.dimensions,
@@ -307,7 +512,7 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
         }
       }
       return err(
-        `No item with id "${op.id}" found in keepouts/zones/holes/silk/silkLines/tracks/vias/dimensions`,
+        `No item with id "${op.id}" found in keepouts/zones/holes/silk/silkLines/silkGroups/tracks/vias/dimensions`,
       );
     }
 
@@ -489,7 +694,15 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
     }
 
     case 'setBoardMeta': {
+      if (op.thickness !== undefined && !(Number.isFinite(op.thickness) && op.thickness > 0 && op.thickness <= 10)) {
+        return err(`Board thickness must be over 0 and at most 10 mm, got ${op.thickness}`);
+      }
+      if (op.mask !== undefined && !Object.hasOwn(MASKS, op.mask)) {
+        return err(`Solder mask must be one of ${Object.keys(MASKS).join(', ')}, got ${op.mask}`);
+      }
       if (op.name !== undefined) board.name = op.name;
+      if (op.thickness !== undefined) board.thickness = op.thickness;
+      if (op.mask !== undefined) board.mask = op.mask;
       if (op.copperLayers !== undefined) {
         const newCopperLayers = op.copperLayers;
         const newValidLayers = copperLayersOf({

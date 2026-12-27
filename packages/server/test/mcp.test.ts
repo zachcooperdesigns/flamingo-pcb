@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -83,16 +83,28 @@ const TOOL_NAMES = [
   'place_component',
   'move_component',
   'remove_component',
+  'set_component_label',
+  'set_component_model',
+  'set_component_silk',
+  'set_cpl_rotation',
+  'set_pad_paste',
   'connect_pins',
   'disconnect_pins',
   'create_net_class',
   'assign_net_class',
   'set_board_outline',
+  'set_board_thickness',
+  'set_board_mask',
+  'set_silk_labels',
   'add_keepout',
   'add_zone',
   'add_mounting_hole',
   'add_silk_text',
   'add_silk_line',
+  'add_silk_graphic',
+  'edit_silk_group',
+  'group_silk',
+  'ungroup_silk',
   'remove_item',
   'add_track',
   'add_via',
@@ -105,6 +117,8 @@ const TOOL_NAMES = [
   'autoroute',
   'export_fab',
   'export_step',
+  'export_schematic',
+  'import_board',
   'screenshot',
 ];
 
@@ -141,11 +155,11 @@ describe('MCP endpoint', () => {
     await rm(projectDir, { recursive: true, force: true });
   });
 
-  it('tools/list returns all 34 core tools', async () => {
+  it('tools/list returns all core tools', async () => {
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
     expect(names).toEqual([...TOOL_NAMES].sort());
-    expect(tools).toHaveLength(34);
+    expect(tools).toHaveLength(48);
   });
 
   it('place_component (mocked part) then get_board_state reflects it', async () => {
@@ -175,6 +189,43 @@ describe('MCP endpoint', () => {
     const r2 = doc.board.components.find((c) => c.refdes === 'R2')!;
     expect(r1.at).toEqual({ x: 5, y: 5 });
     expect(r2.at).toEqual({ x: 10, y: 5 });
+  });
+
+  it('place_component defaults value to the bare MPN, never the long description', async () => {
+    const result = await client.callTool({
+      name: 'place_component',
+      arguments: { lcsc: 'C25804', refdes: 'R1', x: 0, y: 0 },
+    });
+    expect(result.isError).toBeFalsy();
+    const comp = doc.board.components.find((c) => c.refdes === 'R1')!;
+    expect(comp.fields.value).toBe(FIXTURE_INFO.mpn);
+    expect(comp.fields.value).not.toBe(FIXTURE_INFO.description);
+  });
+
+  it('rejects non-positive physical sizes on create_net_class, add_silk_text, set_board_outline, and add_mounting_hole', async () => {
+    const badNetClass = await client.callTool({
+      name: 'create_net_class',
+      arguments: { name: 'bad', trackWidth: 0, clearance: 0.2, viaDrill: 0.3, viaDiameter: 0.6 },
+    });
+    expect(badNetClass.isError).toBe(true);
+
+    const badSilkText = await client.callTool({
+      name: 'add_silk_text',
+      arguments: { layer: 'F.Silk', x: 0, y: 0, text: '', height: 1 },
+    });
+    expect(badSilkText.isError).toBe(true);
+
+    const badOutline = await client.callTool({
+      name: 'set_board_outline',
+      arguments: { shape: 'rect', width: -10, height: 10 },
+    });
+    expect(badOutline.isError).toBe(true);
+
+    const badHole = await client.callTool({
+      name: 'add_mounting_hole',
+      arguments: { x: 0, y: 0, drill: -1, padDiameter: 2 },
+    });
+    expect(badHole.isError).toBe(true);
   });
 
   it('connect_pins then describe_connections mentions the net', async () => {
@@ -332,6 +383,41 @@ describe('MCP endpoint', () => {
     expect(doc.board.holes).toHaveLength(1); // unchanged
   });
 
+  it('add_mounting_hole takes a countersink, reports it in get_board_state, and refuses one that cannot be cut', async () => {
+    const add = (extra: Record<string, unknown>) =>
+      client.callTool({
+        name: 'add_mounting_hole',
+        arguments: { x: 5, y: 5, drill: 2.2, padDiameter: 2.2, plated: false, ...extra },
+      });
+
+    const ok = await add({ countersink: { diameter: 4.4, side: 'bottom' } });
+    expect(ok.isError).toBeFalsy();
+    expect(textOf(ok as any)).toContain('countersunk 4.4mm x 90 deg on the bottom face');
+    expect(doc.board.holes[0]!.countersink).toEqual({ diameter: 4.4, side: 'bottom' });
+
+    const state = textOf((await client.callTool({ name: 'get_board_state', arguments: {} })) as any);
+    expect(state).toContain(`hole ${doc.board.holes[0]!.id} at (5, 5): 2.2mm drill, unplated, countersunk 4.4mm x 90 deg on the bottom face`);
+
+    const refused: [Record<string, unknown>, RegExp][] = [
+      [{ countersink: { diameter: 2, side: 'top' } }, /must be > drill/],
+      [{ countersink: { diameter: 4.4, angle: 180, side: 'top' } }, /between 0 and 180/],
+      [{ countersink: { diameter: 6, side: 'top' } }, /1\.90mm deep.*1\.6mm board/],
+      [{ slotLength: 10, countersink: { diameter: 4.4, side: 'top' } }, /slot/],
+    ];
+    for (const [extra, message] of refused) {
+      const bad = await add(extra);
+      expect(bad.isError).toBe(true);
+      expect(textOf(bad as any)).toMatch(message);
+    }
+    expect(doc.board.holes).toHaveLength(1); // unchanged
+
+    // undo/redo walk the op log: the countersink comes back with the hole.
+    await client.callTool({ name: 'undo', arguments: {} });
+    expect(doc.board.holes).toHaveLength(0);
+    await client.callTool({ name: 'redo', arguments: {} });
+    expect(doc.board.holes[0]!.countersink).toEqual({ diameter: 4.4, side: 'bottom' });
+  });
+
   it('add_silk_line (single segment) creates one removable silk line', async () => {
     const result = await client.callTool({
       name: 'add_silk_line',
@@ -346,7 +432,7 @@ describe('MCP endpoint', () => {
     expect(doc.board.silkLines).toHaveLength(0);
   });
 
-  it('add_silk_line (polyline) creates N-1 connected segments in one call', async () => {
+  it('add_silk_line (polyline) creates ONE silk group of N-1 connected segments', async () => {
     const result = await client.callTool({
       name: 'add_silk_line',
       arguments: {
@@ -362,10 +448,88 @@ describe('MCP endpoint', () => {
       },
     });
     expect(result.isError).toBeFalsy();
-    // 5 points -> 4 segments (a closed rectangle outline).
-    expect(doc.board.silkLines).toHaveLength(4);
-    expect(doc.board.silkLines.every((l) => l.width === 0.2)).toBe(true);
-    expect(textOf(result as any)).toContain('4 silk lines');
+    // 5 points -> 4 segments (a closed rectangle outline), stored as one group.
+    expect(doc.board.silkLines).toHaveLength(0);
+    expect(doc.board.silkGroups).toHaveLength(1);
+    const g = doc.board.silkGroups![0]!;
+    expect(g.lines).toHaveLength(4);
+    expect(g.lines.every((l) => l.width === 0.2)).toBe(true);
+    // Local frame is centred on the outline; the transform puts it back in place.
+    expect(g.at).toEqual({ x: 5, y: 2.5 });
+    expect(textOf(result as any)).toContain('4 segments');
+  });
+
+  it('add_silk_line (polyline) is a single undo step', async () => {
+    await client.callTool({
+      name: 'add_silk_line',
+      arguments: {
+        layer: 'F.Silk',
+        polyline: [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 5 }],
+      },
+    });
+    expect(doc.board.silkGroups?.[0]?.lines).toHaveLength(2); // 3 points -> 2 segments
+
+    const undoResult = await client.callTool({ name: 'undo', arguments: {} });
+    expect(undoResult.isError).toBeFalsy();
+    expect(doc.board.silkGroups ?? []).toHaveLength(0); // whole outline gone in one undo
+  });
+
+  it('add_silk_line with two points (or start+end) stays a loose silk line', async () => {
+    const result = await client.callTool({
+      name: 'add_silk_line',
+      arguments: { layer: 'F.Silk', polyline: [{ x: 0, y: 0 }, { x: 3, y: 0 }] },
+    });
+    expect(result.isError).toBeFalsy();
+    expect(doc.board.silkLines).toHaveLength(1);
+    expect(doc.board.silkGroups ?? []).toHaveLength(0);
+  });
+
+  it('add_silk_graphic imports inline SVG as one filled group, sized and centred', async () => {
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10">' +
+      '<path d="M0 0H20V10H0Z M5 2H15V8H5Z" fill="#000"/></svg>';
+    const result = await client.callTool({
+      name: 'add_silk_graphic',
+      arguments: { layer: 'F.Silk', svg, x: 12, y: 7, width: 8 },
+    });
+    expect(result.isError).toBeFalsy();
+    const g = doc.board.silkGroups![0]!;
+    expect(g.fills).toHaveLength(1);
+    expect(g.fills[0]).toHaveLength(2); // outer + hole (even-odd)
+    expect(g.at).toEqual({ x: 12, y: 7 });
+    expect(textOf(result as any)).toContain('8 x 4 mm');
+  });
+
+  it('edit_silk_group moves, resizes about the centre, rotates and edits text', async () => {
+    await client.callTool({ name: 'add_silk_text', arguments: { layer: 'F.Silk', x: 10, y: 10, text: 'V2', height: 1 } });
+    await client.callTool({
+      name: 'add_silk_line',
+      arguments: { layer: 'F.Silk', start: { x: 8, y: 8 }, end: { x: 12, y: 8 } },
+    });
+    const ids = [doc.board.silk[0]!.id, doc.board.silkLines[0]!.id];
+    const grouped = await client.callTool({ name: 'group_silk', arguments: { ids, name: 'Badge' } });
+    expect(grouped.isError).toBeFalsy();
+    expect(doc.board.silk).toHaveLength(0);
+    expect(doc.board.silkLines).toHaveLength(0);
+    const id = doc.board.silkGroups![0]!.id;
+
+    const edited = await client.callTool({
+      name: 'edit_silk_group',
+      arguments: { id, x: 20, y: 30, scale: 2, rotation: 90, textEdits: [{ index: 0, text: 'V3' }] },
+    });
+    expect(edited.isError).toBeFalsy();
+    const g = doc.board.silkGroups![0]!;
+    expect(g.scale).toBe(2);
+    expect(g.rotation).toBe(90);
+    expect(g.texts[0]!.text).toBe('V3');
+    expect(textOf(edited as any)).toContain('centre (20, 30)');
+
+    const ungrouped = await client.callTool({ name: 'ungroup_silk', arguments: { id } });
+    expect(ungrouped.isError).toBeFalsy();
+    expect(doc.board.silkGroups ?? []).toHaveLength(0);
+    expect(doc.board.silk[0]!.text).toBe('V3');
+    expect(doc.board.silk[0]!.height).toBeCloseTo(2);
+    expect(doc.board.silkLines[0]!.width).toBeCloseTo(0.3);
   });
 
   it('add_silk_line rejects a polyline with fewer than 2 points', async () => {
@@ -633,6 +797,38 @@ describe('MCP endpoint', () => {
     expect(doc.board.components).toHaveLength(0);
   });
 
+  it('new_board refuses to overwrite an existing file unless overwrite:true', async () => {
+    await client.callTool({ name: 'new_board', arguments: { name: 'dup', copperLayers: 2 } });
+    await client.callTool({ name: 'place_component', arguments: { lcsc: 'C25804', refdes: 'R1', x: 0, y: 0 } });
+    await client.callTool({ name: 'save_board', arguments: {} });
+    expect(doc.board.components).toHaveLength(1);
+
+    const blocked = await client.callTool({ name: 'new_board', arguments: { name: 'dup', copperLayers: 2 } });
+    expect(blocked.isError).toBe(true);
+    expect(textOf(blocked as any)).toContain('already exists');
+    // Refused: the live doc (and its unsaved undo history) is untouched.
+    expect(doc.board.components).toHaveLength(1);
+
+    const forced = await client.callTool({
+      name: 'new_board',
+      arguments: { name: 'dup', copperLayers: 2, overwrite: true },
+    });
+    expect(forced.isError).toBeFalsy();
+    expect(doc.board.components).toHaveLength(0);
+  });
+
+  it('import_board refuses to overwrite an existing destination unless overwrite:true', async () => {
+    const dest = join(projectDir, 'imported.flamingo');
+    await writeFile(dest, serializeBoard(newBoard('preexisting', 2)), 'utf8');
+
+    const blocked = await client.callTool({
+      name: 'import_board',
+      arguments: { source: 'whatever.epro', path: 'imported.flamingo' },
+    });
+    expect(blocked.isError).toBe(true);
+    expect(textOf(blocked as any)).toContain('already exists');
+  });
+
   it('open_board loads a board file written by new_board', async () => {
     await client.callTool({ name: 'new_board', arguments: { name: 'other', copperLayers: 2 } });
     const boardPath = join(projectDir, 'other.flamingo');
@@ -644,6 +840,27 @@ describe('MCP endpoint', () => {
     const result = await client.callTool({ name: 'open_board', arguments: { path: boardPath } });
     expect(result.isError).toBeFalsy();
     expect(doc.board.name).toBe('other');
+  });
+
+  it('open_board refuses paths outside the project and non-.flamingo files', async () => {
+    const escape = await client.callTool({
+      name: 'open_board',
+      arguments: { path: join('..', '..', 'etc', 'passwd') },
+    });
+    expect(escape.isError).toBe(true);
+    expect(textOf(escape as any)).toContain('.flamingo file inside the project');
+
+    const absolute = await client.callTool({
+      name: 'open_board',
+      arguments: { path: '/etc/passwd' },
+    });
+    expect(absolute.isError).toBe(true);
+
+    const wrongExt = await client.callTool({
+      name: 'open_board',
+      arguments: { path: 'board.json' },
+    });
+    expect(wrongExt.isError).toBe(true);
   });
 
   it('autoroute (mocked router) adds tracks and reports full routing', async () => {
@@ -700,6 +917,63 @@ describe('MCP endpoint', () => {
     });
     expect(openResult.isError).toBeFalsy();
     expect(doc.board.components).toHaveLength(1);
+  });
+
+  it('save_board with path saves as a new file and retargets future saves', async () => {
+    await client.callTool({ name: 'new_board', arguments: { name: 'original', copperLayers: 2 } });
+    const result = await client.callTool({
+      name: 'save_board',
+      arguments: { path: 'copies/renamed.flamingo' },
+    });
+    expect(result.isError).toBeFalsy();
+    expect(textOf(result as any)).toContain('renamed.flamingo');
+    expect(doc.filePath).toBe(join(projectDir, 'copies', 'renamed.flamingo'));
+
+    const openResult = await client.callTool({
+      name: 'open_board',
+      arguments: { path: join(projectDir, 'copies', 'renamed.flamingo') },
+    });
+    expect(openResult.isError).toBeFalsy();
+    expect(doc.board.name).toBe('original');
+  });
+
+  it('save_board rejects a path outside the project directory', async () => {
+    const result = await client.callTool({
+      name: 'save_board',
+      arguments: { path: '/tmp/escape.flamingo' },
+    });
+    expect(result.isError).toBe(true);
+    expect(textOf(result as any)).toContain('inside the project');
+  });
+
+  describe('export_schematic', () => {
+    it('writes the SVG and PNG and reports what was drawn', async () => {
+      await client.callTool({ name: 'place_component', arguments: { lcsc: 'C25804', refdes: 'R1', x: 0, y: 0 } });
+      await client.callTool({ name: 'place_component', arguments: { lcsc: 'C25804', refdes: 'R2', x: 5, y: 0 } });
+      await client.callTool({ name: 'connect_pins', arguments: { net: 'MID', pins: ['R1.2', 'R2.1'] } });
+      await client.callTool({ name: 'connect_pins', arguments: { net: 'GND', pins: ['R2.2'] } });
+
+      const result = await client.callTool({ name: 'export_schematic', arguments: { outDir: 'docs' } });
+      expect(result.isError).toBeFalsy();
+      const text = textOf(result as any);
+      expect(text).toContain(join(projectDir, 'docs', 'mcptest-schematic.svg'));
+      expect(text).toContain('2 components, 2 nets; 4 pins drawn: 2 on wires, 0 by net label, 1 on power symbols, 1 unconnected.');
+      // The mocked parts API has no symbols, so both parts are generic boxes.
+      expect(text).toContain('generic box');
+      const svg = await readFile(join(projectDir, 'docs', 'mcptest-schematic.svg'), 'utf8');
+      expect(svg).toContain('>MID<');
+      const png = await readFile(join(projectDir, 'docs', 'mcptest-schematic.png'));
+      expect(png.subarray(1, 4).toString()).toBe('PNG');
+    });
+
+    it('can skip the PNG, and refuses an empty board', async () => {
+      const empty = await client.callTool({ name: 'export_schematic', arguments: {} });
+      expect(empty.isError).toBe(true);
+      await client.callTool({ name: 'place_component', arguments: { lcsc: 'C25804', refdes: 'R1', x: 0, y: 0 } });
+      const result = await client.callTool({ name: 'export_schematic', arguments: { outDir: 'docs', png: false } });
+      expect(result.isError).toBeFalsy();
+      await expect(stat(join(projectDir, 'docs', 'mcptest-schematic.png'))).rejects.toThrow();
+    });
   });
 
   describe('export_fab', () => {
@@ -763,6 +1037,19 @@ describe('MCP endpoint', () => {
         const st = await stat(join(customDir, f));
         expect(st.isFile()).toBe(true);
       }
+    });
+
+    it('says which holes need a countersink, since the drill files cannot', async () => {
+      await client.callTool({ name: 'new_board', arguments: { name: 'expcsk', copperLayers: 2 } });
+      await client.callTool({
+        name: 'add_mounting_hole',
+        arguments: { x: 5, y: 5, drill: 2.2, padDiameter: 2.2, plated: false, countersink: { diameter: 4.4, side: 'bottom' } },
+      });
+      const result = await client.callTool({ name: 'export_fab', arguments: { waiveDrc: true } });
+      expect(result.isError).toBeFalsy();
+      const text = textOf(result as any);
+      expect(text).toContain('NOT in the drill files');
+      expect(text).toContain('X5.000 Y5.000  drill 2.2mm non-plated  countersink 4.4mm x 90 deg included angle, BOTTOM face');
     });
 
     it('defaults outDir to <dirname(board file)>/fab when outDir is omitted', async () => {
@@ -899,6 +1186,31 @@ describe('MCP endpoint — persistence edge cases', () => {
       expect(text).toContain('no file path set');
     } finally {
       await client.close();
+      await started.close();
+      await rm(projectDir, { recursive: true, force: true });
+    }
+  });
+
+  it('get_board_state surfaces a failed debounced save instead of losing it silently', async () => {
+    const projectDir = await mkdtemp(join(tmpdir(), 'flamingo-mcp-saveerr-'));
+    const badDir = join(projectDir, 'does-not-exist-yet');
+    // Doc.save() doesn't mkdir -- a filePath under a missing directory fails
+    // every write until the directory shows up.
+    const doc = new Doc(newBoard('badsave', 2), join(badDir, 'board.flamingo'), 20);
+    const started = await startServer(doc, 0, { partsApi: mockPartsApi, projectDir, routeRunner: mockRouteRunner });
+    const client = new Client({ name: 'test-client', version: '0.0.0' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(`http://localhost:${started.port}/mcp`)));
+
+    try {
+      await client.callTool({ name: 'set_board_outline', arguments: { shape: 'rect', width: 5, height: 5 } });
+      // Let the 20ms debounce fire and fail.
+      await new Promise((r) => setTimeout(r, 200));
+
+      const state = await client.callTool({ name: 'get_board_state', arguments: {} });
+      expect(textOf(state as any).toLowerCase()).toContain('save');
+    } finally {
+      await client.close();
+      await mkdir(badDir, { recursive: true }); // let started.close()'s flush succeed
       await started.close();
       await rm(projectDir, { recursive: true, force: true });
     }

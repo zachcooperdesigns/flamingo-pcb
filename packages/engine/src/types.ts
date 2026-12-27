@@ -44,6 +44,11 @@ export interface Pad {
   polygon?: Point[]; // when shape==='polygon', relative to `at`
   drill?: { diameter: number; slotLength?: number; plated: boolean };
   layer: 'top' | 'bottom' | 'through';
+  /**
+   * Stencil paste override. true on a through-hole pad = paste-in-hole (e.g. USB-C shell legs reflowed on the
+   * SMT line); false on an SMD pad = no paste (bare test / pogo pad). Default: SMD pads get paste, through pads don't.
+   */
+  paste?: boolean;
 }
 
 export type SilkItem =
@@ -107,6 +112,40 @@ export interface ComponentInst {
     package?: string;
     basic?: boolean;
   };
+  /**
+   * Optional refdes silk label override. Absent = the board-aware automatic
+   * placement in labels.ts. `offset` pins the label's centre at
+   * `at + offset` (world-space mm, so the label rides along when the part
+   * moves; it never rotates — labels stay upright). `hidden` drops the label
+   * from the renderers, the Gerber legend, STEP and DRC's silk-over-pad
+   * check (JLCPCB assembly reads the CPL, not the legend).
+   */
+  label?: { offset?: Point; hidden?: boolean };
+  /**
+   * Optional footprint-silk override. `hidden` drops the footprint's own
+   * silk items (outline lines/arcs/text from the LCSC footprint) from the
+   * renderers, the Gerber legend, STEP and DRC's silk-over-pad check — for
+   * parts packed so tightly that their outline lands on a neighbour's pad.
+   * The refdes label is separate (`label`).
+   */
+  silk?: { hidden?: boolean };
+  /**
+   * Degrees added to this part's CPL rotation. For parts whose JLC library
+   * image is turned relative to the footprint (found by checking pin 1 in
+   * JLC's placement preview). Affects the CPL only, never the board.
+   */
+  cplRotationOffset?: number;
+  /**
+   * The part's own 3D model, for a part EasyEDA has none for (a module, a
+   * hand-fitted switch). `file` is an OBJ beside the board file (path relative
+   * to it): millimetres, +Z up, colours as inline `newmtl … Kd … endmtl`
+   * blocks, the way EasyEDA writes its own. It is placed like an EasyEDA
+   * model: turned by `rotationDeg`, its box centred on `originMm` (footprint
+   * mm, default the part's origin) with its bottom `zMm` above the board
+   * face (default 0). It beats the LCSC part's model in the 3D view and the
+   * STEP HD export.
+   */
+  model?: { file: string; originMm?: Point; zMm?: number; rotationDeg?: { x: number; y: number; z: number } };
 }
 
 export interface Net {
@@ -173,6 +212,17 @@ export interface MountingHole {
   slotLength?: number;
   /** Orientation of the slot's long axis in degrees CCW (0 = along +x). Default 0. */
   rotation?: number;
+  /** Conical countersink cut into one face of the board. Round holes only. */
+  countersink?: Countersink;
+}
+
+export interface Countersink {
+  /** Diameter across the cone at the board face, in mm (> the hole's drill). */
+  diameter: number;
+  /** Included angle of the cone in degrees. Default 90. */
+  angle?: number;
+  /** The board face the cone is cut into. */
+  side: 'top' | 'bottom';
 }
 
 export interface SilkText {
@@ -196,6 +246,50 @@ export interface SilkLine {
   width: number;
 }
 
+/** A text item inside a SilkGroup, in the group's local frame (mm). */
+export interface SilkGroupText {
+  text: string;
+  /** Centre of the text, local frame. */
+  at: Point;
+  height: number;
+  /** Degrees CCW, local frame. */
+  rotation: number;
+}
+
+/** A stroked line inside a SilkGroup, in the group's local frame (mm). */
+export interface SilkGroupLine {
+  start: Point;
+  end: Point;
+  width: number;
+}
+
+/**
+ * An editable silkscreen graphic: filled shapes, strokes and text that move,
+ * scale, rotate and mirror as one. Geometry is stored in a local frame (mm)
+ * and placed on the board by the transform
+ *
+ *   world = at + rotate(rotation) · scale · (mirror ? (-x, y) : (x, y))
+ *
+ * so dragging/resizing only rewrites `at` / `scale` / `rotation` and never
+ * resamples the artwork. Line widths and text heights scale with `scale`.
+ * Text glyphs are never mirrored by `mirror` (only their placement is): they
+ * follow their layer's reading convention like every other silk text.
+ */
+export interface SilkGroup {
+  id: string;
+  name: string;
+  layer: 'F.Silk' | 'B.Silk';
+  at: Point;
+  rotation: number;
+  scale: number;
+  mirror?: boolean;
+  /** Filled shapes. Each entry is one shape: a set of closed rings filled
+   * with the even-odd rule (holes are simply rings nested inside others). */
+  fills: Point[][][];
+  lines: SilkGroupLine[];
+  texts: SilkGroupText[];
+}
+
 /**
  * A linear dimension annotation between two measured points. Documentation
  * only — never affects DRC, routing, or fab outputs. The dimension line runs
@@ -213,6 +307,14 @@ export interface Board {
   formatVersion: 1;
   name: string;
   copperLayers: 2 | 4 | 6;
+  /** Finished board thickness in mm, a fab order setting. Absent on boards saved
+   * before it existed: read it as `boardThickness(board)` (1.6). The 3D view and
+   * the STEP exports draw the board this thick. */
+  thickness?: number;
+  /** Solder mask colour, a fab order setting (Gerbers do not carry it). Absent means
+   * purple: read it as `boardMask(board)`. The 3D view and the STEP exports draw the
+   * board, the copper under the mask and the silk ink in this colour's palette. */
+  mask?: 'purple' | 'white';
   outline: PathSeg[];
   keepouts: Keepout[];
   holes: MountingHole[];
@@ -224,6 +326,15 @@ export interface Board {
   zones: Zone[];
   silk: SilkText[];
   silkLines: SilkLine[];
+  /** Editable silk graphics (see SilkGroup). Optional: absent on boards saved
+   * before groups existed; read it as `board.silkGroups ?? []`. */
+  silkGroups?: SilkGroup[];
   dimensions: Dimension[];
-  rules: 'jlcpcb-2l' | 'jlcpcb-4l' | 'jlcpcb-6l';
+  rules: 'jlcpcb-2l' | 'jlcpcb-4l' | 'jlcpcb-4l-adv' | 'jlcpcb-6l';
+  /**
+   * Print each component's reference designator (R12, C25…) on the silkscreen.
+   * Absent or true: printed (the default). false: left off: for boards too dense
+   * for labels; the BOM and pick-and-place files still carry every refdes.
+   */
+  silkRefdes?: boolean;
 }

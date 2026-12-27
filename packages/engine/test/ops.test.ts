@@ -6,6 +6,7 @@ import type {
   Board,
   Footprint,
   ComponentInst,
+  MountingHole,
   Pad,
   Net,
   NetClass,
@@ -246,6 +247,18 @@ describe('applyOp', () => {
     });
   });
 
+  describe('setSilkRefdes', () => {
+    it('stores false when turned off and removes the field when turned back on', () => {
+      const off = applyOp(baseBoard(), { op: 'setSilkRefdes', show: false });
+      expect(off.ok).toBe(true);
+      if (!off.ok) return;
+      expect(off.board.silkRefdes).toBe(false);
+      const on = applyOp(off.board, { op: 'setSilkRefdes', show: true });
+      expect(on.ok).toBe(true);
+      if (on.ok) expect('silkRefdes' in on.board).toBe(false);
+    });
+  });
+
   describe('addKeepout', () => {
     it('adds a keepout with a generated id', () => {
       const board = baseBoard();
@@ -320,6 +333,37 @@ describe('applyOp', () => {
       const round = parseBoard(serializeBoard(result.board));
       expect(round.holes[0].slotLength).toBe(15);
       expect(round.holes[0].rotation).toBe(90);
+    });
+
+    it('carries a countersink through the op and a serialize round-trip', () => {
+      const countersink = { diameter: 4.4, angle: 90, side: 'bottom' as const };
+      const result = applyOp(baseBoard(), {
+        op: 'addHole',
+        hole: { at: { x: 2, y: 3 }, drill: 2.2, padDiameter: 2.2, plated: false, countersink },
+      });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.board.holes[0].countersink).toEqual(countersink);
+      expect(parseBoard(serializeBoard(result.board)).holes[0].countersink).toEqual(countersink);
+    });
+
+    it('refuses a countersink that cannot be cut', () => {
+      const add = (hole: Partial<MountingHole>) =>
+        applyOp(baseBoard(), {
+          op: 'addHole',
+          hole: { at: { x: 0, y: 0 }, drill: 2.2, padDiameter: 2.2, plated: false, ...hole },
+        });
+      const error = (hole: Partial<MountingHole>) => {
+        const r = add(hole);
+        return r.ok ? '' : r.error;
+      };
+      expect(error({ countersink: { diameter: 2.2, side: 'top' } })).toMatch(/must be > drill/);
+      expect(error({ countersink: { diameter: 4.4, angle: 180, side: 'top' } })).toMatch(/between 0 and 180/);
+      expect(error({ countersink: { diameter: 4.4, angle: 0, side: 'top' } })).toMatch(/between 0 and 180/);
+      // (5.4 - 2.2) / 2 / tan(45 deg) = 1.6mm: right through the 1.6mm board.
+      expect(error({ countersink: { diameter: 5.4, side: 'top' } })).toMatch(/1\.60mm deep/);
+      expect(error({ slotLength: 10, countersink: { diameter: 4.4, side: 'top' } })).toMatch(/slot/);
+      expect(add({ countersink: { diameter: 5.3, side: 'top' } }).ok).toBe(true);
     });
   });
 
@@ -399,6 +443,27 @@ describe('applyOp', () => {
 
       expect(applyOp(board, { op: 'editHole', id: 'SLOT1', hole: { drill: 0 } }).ok).toBe(false);
       expect(applyOp(board, { op: 'editHole', id: 'NOPE', hole: {} }).ok).toBe(false);
+    });
+
+    it('adds, validates and removes a countersink', () => {
+      const board = baseBoard();
+      board.holes.push({ id: 'H1', at: { x: 10, y: 10 }, drill: 2.2, padDiameter: 2.2, plated: false });
+      const edit = (b: Board, hole: Partial<MountingHole>) => applyOp(b, { op: 'editHole', id: 'H1', hole });
+
+      const sunk = edit(board, { countersink: { diameter: 4.4, side: 'bottom' } });
+      expect(sunk.ok).toBe(true);
+      if (!sunk.ok) return;
+      expect(sunk.board.holes[0].countersink).toEqual({ diameter: 4.4, side: 'bottom' });
+      expect(board.holes[0].countersink).toBeUndefined(); // the input board is untouched
+
+      // Each of these would leave a countersink that cannot be cut.
+      expect(edit(sunk.board, { drill: 4.4 }).ok).toBe(false);
+      expect(edit(sunk.board, { slotLength: 10 }).ok).toBe(false);
+      expect(edit(sunk.board, { countersink: { diameter: 9, side: 'bottom' } }).ok).toBe(false);
+
+      // Diameter 0 means no countersink.
+      const plain = edit(sunk.board, { countersink: { diameter: 0, side: 'bottom' } });
+      expect(plain.ok && plain.board.holes[0].countersink).toBeUndefined();
     });
   });
 
@@ -866,6 +931,19 @@ describe('applyOp', () => {
   });
 
   describe('setBoardMeta', () => {
+    it('sets the thickness and refuses one that is not a real size', () => {
+      const result = applyOp(baseBoard(), { op: 'setBoardMeta', thickness: 2 });
+      expect(result.ok).toBe(true);
+      if (result.ok) expect(result.board.thickness).toBe(2);
+      expect(applyOp(baseBoard(), { op: 'setBoardMeta', thickness: 0 }).ok).toBe(false);
+    });
+
+    it('sets the solder mask colour and refuses one it has no palette for', () => {
+      const result = applyOp(baseBoard(), { op: 'setBoardMeta', mask: 'white' });
+      expect(result.ok && result.board.mask).toBe('white');
+      expect(applyOp(baseBoard(), { op: 'setBoardMeta', mask: 'plaid' as 'white' }).ok).toBe(false);
+    });
+
     it('updates the name', () => {
       const board = baseBoard();
       const result = applyOp(board, { op: 'setBoardMeta', name: 'renamed-board' });
@@ -914,5 +992,80 @@ describe('applyOp', () => {
       const result = applyOp(board, { op: 'setBoardMeta', copperLayers: 4 });
       expect(result.ok).toBe(true);
     });
+  });
+});
+
+describe('setComponentLabel', () => {
+  it('sets, survives a save/load round trip, and clears the label override', () => {
+    let b: Board = newBoard('t', 2);
+    const place: Op = {
+      op: 'placeComponent', refdes: 'R1', lcsc: 'C1', footprint: makeFootprint(['1', '2']),
+      at: { x: 5, y: 5 }, rotation: 0, side: 'top', fields: {},
+    };
+    b = applyOp(b, place).board!;
+    b = applyOp(b, { op: 'setComponentLabel', refdes: 'R1', label: { offset: { x: 0, y: -2 }, hidden: true } }).board!;
+    expect(b.components[0].label).toEqual({ offset: { x: 0, y: -2 }, hidden: true });
+    const back = parseBoard(serializeBoard(b));
+    expect(back.components[0].label).toEqual({ offset: { x: 0, y: -2 }, hidden: true });
+    b = applyOp(b, { op: 'setComponentLabel', refdes: 'R1' }).board!;
+    expect(b.components[0].label).toBeUndefined();
+    expect(applyOp(b, { op: 'setComponentLabel', refdes: 'ZZ9' }).error).toBeTruthy();
+  });
+});
+
+describe('setComponentSilk', () => {
+  it('hides and restores footprint silk', () => {
+    let b: Board = newBoard('t', 2);
+    b = applyOp(b, {
+      op: 'placeComponent', refdes: 'R1', lcsc: 'C1', footprint: makeFootprint(['1', '2']),
+      at: { x: 5, y: 5 }, rotation: 0, side: 'top', fields: {},
+    }).board!;
+    b = applyOp(b, { op: 'setComponentSilk', refdes: 'R1', hidden: true }).board!;
+    expect(b.components[0].silk).toEqual({ hidden: true });
+    b = applyOp(b, { op: 'setComponentSilk', refdes: 'R1', hidden: false }).board!;
+    expect(b.components[0].silk).toBeUndefined();
+  });
+});
+
+describe('setComponentModel', () => {
+  it('names an OBJ beside the board, refuses a path that leaves the folder, and takes the model off', () => {
+    let b: Board = applyOp(newBoard('t', 2), {
+      op: 'placeComponent', refdes: 'U1', lcsc: '', footprint: makeFootprint(['1', '2']),
+      at: { x: 5, y: 5 }, rotation: 0, side: 'top', fields: {},
+    }).board!;
+    b = applyOp(b, { op: 'setComponentModel', refdes: 'U1', model: { file: 'models/u1.obj', zMm: 0.2 } }).board!;
+    expect(b.components[0].model).toEqual({ file: 'models/u1.obj', zMm: 0.2 });
+    for (const file of ['../u1.obj', '/etc/u1.obj', 'models/u1.step'])
+      expect(applyOp(b, { op: 'setComponentModel', refdes: 'U1', model: { file } }).ok).toBe(false);
+    b = applyOp(b, { op: 'setComponentModel', refdes: 'U1' }).board!;
+    expect(b.components[0].model).toBeUndefined();
+  });
+});
+
+describe('setCplRotationOffset / setPadPaste', () => {
+  const placed = (): Board =>
+    applyOp(newBoard('t', 2), {
+      op: 'placeComponent', refdes: 'R1', lcsc: 'C1', footprint: makeFootprint(['1', '2']),
+      at: { x: 5, y: 5 }, rotation: 90, side: 'top', fields: {},
+    }).board!;
+
+  it('stores a normalized CPL offset, survives a round trip, clears on 0, never turns the part', () => {
+    let b = applyOp(placed(), { op: 'setCplRotationOffset', refdes: 'R1', offset: -90 }).board!;
+    expect(b.components[0].cplRotationOffset).toBe(270);
+    expect(b.components[0].rotation).toBe(90);
+    expect(parseBoard(serializeBoard(b)).components[0].cplRotationOffset).toBe(270);
+    b = applyOp(b, { op: 'setCplRotationOffset', refdes: 'R1', offset: 360 }).board!;
+    expect(b.components[0].cplRotationOffset).toBeUndefined();
+    expect(applyOp(b, { op: 'setCplRotationOffset', refdes: 'R1', offset: NaN }).error).toBeTruthy();
+    expect(applyOp(b, { op: 'setCplRotationOffset', refdes: 'ZZ9', offset: 90 }).error).toBeTruthy();
+  });
+
+  it('sets and clears the paste override on one pad only', () => {
+    let b = applyOp(placed(), { op: 'setPadPaste', refdes: 'R1', pad: '2', paste: false }).board!;
+    expect(b.components[0].footprint.pads.map((p) => p.paste)).toEqual([undefined, false]);
+    expect(parseBoard(serializeBoard(b)).components[0].footprint.pads[1].paste).toBe(false);
+    b = applyOp(b, { op: 'setPadPaste', refdes: 'R1', pad: '2' }).board!;
+    expect(b.components[0].footprint.pads[1].paste).toBeUndefined();
+    expect(applyOp(b, { op: 'setPadPaste', refdes: 'R1', pad: '9', paste: false }).error).toBeTruthy();
   });
 });

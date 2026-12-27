@@ -15,17 +15,56 @@ export type {
   Zone,
   Keepout,
   MountingHole,
+  Countersink,
   SilkText,
   Dimension,
   SilkLine,
+  SilkGroup,
+  SilkGroupLine,
+  SilkGroupText,
   Board,
 } from './types.js';
+
+// Editable silk graphics (groups) + SVG import
+export {
+  SILK_TEXT_ADVANCE,
+  silkGroupToWorld,
+  silkGroupToLocal,
+  silkGroupRotation,
+  silkGroupWorld,
+  allSilkLines,
+  allSilkTexts,
+  allSilkFills,
+  silkTextCorners,
+  silkGroupLocalBounds,
+  silkGroupCorners,
+  silkGroupSize,
+  silkGroupCenter,
+  silkGroupContains,
+  fillShapes,
+  moveSilkGroup,
+  scaleSilkGroupFromCorner,
+  rotateSilkGroup,
+  rescaleSilkGroupAboutCenter,
+  setSilkGroupMirror,
+  setSilkGroupRotation,
+  centerSilkGroupAt,
+  silkGroupRotateHandle,
+  localizeSilkContents,
+  silkGroupWorldContents,
+  MIN_SILK_GROUP_SCALE,
+} from './silkgroup.js';
+export type { FillShape, WorldSilkContents } from './silkgroup.js';
+export { DEFAULT_SILK_TO_PAD, silkClearanceRegions, silkClearanceUnion } from './silkclip.js';
+export type { SilkLayerId } from './silkclip.js';
+export { svgToSilk, parsePathData, parseTransform } from './svg.js';
+export type { SvgToSilkOptions, SvgToSilkResult } from './svg.js';
 
 // Re-export board functions
 export { newBoard, serializeBoard, parseBoard } from './board.js';
 
 // Re-export layer functions
-export { copperLayersOf, isCopper, padCopperLayers } from './layers.js';
+export { boardMask, boardThickness, MASKS, copperLayersOf, isCopper, padCopperLayers } from './layers.js';
 
 // Re-export geometry functions
 export {
@@ -49,9 +88,13 @@ export {
   componentTransformRotation,
   isSlot,
   holeSlotCenterline,
+  padDrillCenterline,
   footprintHoles,
   allHoles,
   capsulePolygon,
+  countersinkDepth,
+  countersinkError,
+  countersinkRadiusOn,
 } from './geometry.js';
 export type { PolyGroup } from './geometry.js';
 
@@ -60,10 +103,13 @@ export type { PolyGroup } from './geometry.js';
 export {
   componentBodyBBox,
   componentLabelPlacement,
+  showsRefdesLabels,
   componentLabelRect,
   COMPONENT_LABEL_HEIGHT_MM,
   COMPONENT_LABEL_GAP_MM,
   COMPONENT_LABEL_CHAR_ADVANCE,
+  componentLabelHidden,
+  componentSilkHidden,
 } from './labels.js';
 export type { ComponentLabelPlacement, ComponentLabelPosition } from './labels.js';
 
@@ -98,7 +144,7 @@ export {
 } from './render.js';
 
 // Re-export zone fill
-export { fillZone, fillAllZones, bufferPolygon } from './zonefill.js';
+export { fillZone, fillAllZones, bufferPolygon, unionPolygons } from './zonefill.js';
 export type { StitchOptions, StitchPlan } from './stitch.js';
 export { planZoneStitching } from './stitch.js';
 
@@ -106,4 +152,17 @@ export { planZoneStitching } from './stitch.js';
 export type { RuleSet } from './drc/rules.js';
 export { RULESETS } from './drc/rules.js';
 export type { DrcViolation, CopperItem } from './drc/types.js';
-export { runDRC, buildCopperItems, groupFillRings } from './drc/drc.js';
+export { runDRC, runDrcAdvisories, buildCopperItems, groupFillRings } from './drc/drc.js';
+
+// Re-export schematic generation (a drawing made from the board's netlist)
+export type {
+  SymbolShape,
+  SchematicSymbolPin,
+  SymbolPinText,
+  SchematicSymbol,
+  SchematicPrim,
+  SchematicPin,
+  Schematic,
+  SchematicOpts,
+} from './schematic/index.js';
+export { buildSchematic, renderSchematicSVG, genericSymbol, symbolBBox, netKind } from './schematic/index.js';

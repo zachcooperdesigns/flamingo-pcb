@@ -390,6 +390,23 @@ describe('runDRC', () => {
     expect(violations.some((v) => v.items.includes('R1') && v.items.includes('U8.1'))).toBe(true);
   });
 
+  it('silk-over-pad: with labels off (silkRefdes: false), a blocked label is not checked, but footprint silk still is', () => {
+    const b = base();
+    b.silkRefdes = false;
+    b.components.push(makeComponent('R1', { x: 0, y: 0 }, [smdPad('1', 'top', { x: 0, y: 0 })]));
+    b.components.push(
+      makeComponent('U8', { x: 0, y: 0 }, [smdPad('1', 'top', { x: 0, y: 0 }, { w: 12, h: 12 })]),
+    );
+    expect(violationsOf(b, 'silk-over-pad').some((v) => v.items.includes('R1'))).toBe(false);
+
+    // Footprint outline silk is unaffected by the setting.
+    const silk: SilkItem[] = [{ kind: 'line', start: { x: -1, y: 20 }, end: { x: 1, y: 20 }, width: 0.2 }];
+    b.components.push(
+      makeComponent('R3', { x: 0, y: 0 }, [smdPad('1', 'top', { x: 0, y: 20 })], { footprintOverrides: { silk } }),
+    );
+    expect(violationsOf(b, 'silk-over-pad').some((v) => v.items.includes('R3'))).toBe(true);
+  });
+
   it('unconnected-net: net with two unbridged pads violates', () => {
     const b = base();
     b.components.push(makeComponent('R1', { x: 0, y: 0 }, [smdPad('1', 'top', { x: 0, y: 0 })]));

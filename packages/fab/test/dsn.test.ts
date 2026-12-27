@@ -236,4 +236,83 @@ describe('exportDSN', () => {
     const dsn = exportDSN(b);
     expect(dsn).toMatch(/\(padstack poly_[0-9a-f]{8}_F \(shape \(polygon F\.Cu 0 /);
   });
+
+  describe('plane layers', () => {
+    const zone = (layer: 'F.Cu' | 'In1.Cu' | 'In2.Cu', net: string): Op => ({
+      op: 'addZone',
+      zone: {
+        layer,
+        net,
+        polygon: [
+          { x: 0, y: 0 },
+          { x: 20, y: 0 },
+          { x: 20, y: 15 },
+        ],
+        clearance: 0.25,
+        minWidth: 0.2,
+        thermal: { gap: 0.3, spokeWidth: 0.3 },
+      },
+    });
+    /** tinyBoard on 4 layers, with a second net N2 so planes can mix nets. */
+    function fourLayer(): Board {
+      let b: Board = { ...tinyBoard(), copperLayers: 4 };
+      b = apply(b, { op: 'connectPins', net: 'N2', pins: ['R1.1', 'R2.2'] });
+      return b;
+    }
+
+    it('keeps every layer signal when there are no inner zones', () => {
+      const dsn = exportDSN(fourLayer());
+      expect(dsn).not.toContain('(type power)');
+      expect(dsn).not.toContain('(plane ');
+      // 2-layer boards are unchanged (golden test above covers the full text).
+      expect(exportDSN(tinyBoard())).not.toContain('(type power)');
+    });
+
+    it('exports a single-net inner zone as a power layer with a plane', () => {
+      let b = fourLayer();
+      b = apply(b, zone('In1.Cu', 'N1'));
+      const dsn = exportDSN(b);
+      expect(dsn).toContain('(layer In1.Cu (type power))');
+      expect(dsn).toContain('(layer In2.Cu (type signal))');
+      expect(dsn).toContain('(plane N1 (polygon In1.Cu 0 0 0 20000 0 20000 15000))');
+    });
+
+    it('leaves outer-layer pours and evenly split inner layers as signal layers', () => {
+      let b = fourLayer();
+      b = apply(b, zone('F.Cu', 'N1'));
+      // Two nets, each covering under half the board: not a plane layer.
+      b = apply(b, { ...zone('In2.Cu', 'N1'), zone: { ...(zone('In2.Cu', 'N1') as any).zone, polygon: [
+        { x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 15 }, { x: 0, y: 15 },
+      ] } } as Op);
+      b = apply(b, { ...zone('In2.Cu', 'N2'), zone: { ...(zone('In2.Cu', 'N2') as any).zone, polygon: [
+        { x: 10, y: 0 }, { x: 20, y: 0 }, { x: 20, y: 15 }, { x: 10, y: 15 },
+      ] } } as Op);
+      const dsn = exportDSN(b);
+      expect(dsn).toContain('(layer F.Cu (type signal))');
+      expect(dsn).toContain('(layer In2.Cu (type signal))');
+      expect(dsn).not.toContain('(plane ');
+    });
+
+    it('treats a dominant plane with a small island of another net as a split plane', () => {
+      let b = fourLayer();
+      b = apply(b, { ...zone('In2.Cu', 'N1'), zone: { ...(zone('In2.Cu', 'N1') as any).zone, polygon: [
+        { x: 0, y: 0 }, { x: 20, y: 0 }, { x: 20, y: 15 }, { x: 0, y: 15 },
+      ] } } as Op);
+      b = apply(b, { ...zone('In2.Cu', 'N2'), zone: { ...(zone('In2.Cu', 'N2') as any).zone, polygon: [
+        { x: 1, y: 1 }, { x: 3, y: 1 }, { x: 3, y: 3 }, { x: 1, y: 3 },
+      ] } } as Op);
+      const dsn = exportDSN(b);
+      expect(dsn).toContain('(layer In2.Cu (type power))');
+      expect(dsn).toContain('(plane N1 (polygon In2.Cu 0 ');
+      expect(dsn).toContain('(plane N2 (polygon In2.Cu 0 1000 1000 3000 1000 3000 3000 1000 3000))');
+    });
+
+    it('keeps the layer power but omits the plane when its net is not being routed', () => {
+      let b = fourLayer();
+      b = apply(b, zone('In1.Cu', 'N2'));
+      const dsn = exportDSN(b, { nets: ['N1'] });
+      expect(dsn).toContain('(layer In1.Cu (type power))');
+      expect(dsn).not.toContain('(plane N2');
+    });
+  });
 });

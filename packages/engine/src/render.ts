@@ -21,7 +21,7 @@ import {
   capsulePolygon,
 } from './geometry.js';
 import { copperLayersOf, padCopperLayers } from './layers.js';
-import { componentLabelPlacement } from './labels.js';
+import { componentLabelPlacement, showsRefdesLabels } from './labels.js';
 import type { RatLine } from './connectivity.js';
 
 export interface RenderOpts {
@@ -384,11 +384,13 @@ export function renderSVG(b: Board, opts: RenderOpts = {}): string {
       }
       // refdes label: always rendered, adjacent to the component body
       // (below/right/left/above, pad-avoiding) per componentLabelPlacement.
-      const lp = componentLabelPlacement(b, c);
-      const at = svg(lp.at);
-      parts.push(
-        `<text x="${fmt(at.x)}" y="${fmt(at.y)}" font-family="monospace" font-size="${fmt(lp.height)}" text-anchor="middle" dominant-baseline="central" fill="${color}">${escapeXml(c.refdes)}</text>`,
-      );
+      if (showsRefdesLabels(b)) {
+        const lp = componentLabelPlacement(b, c);
+        const at = svg(lp.at);
+        parts.push(
+          `<text x="${fmt(at.x)}" y="${fmt(at.y)}" font-family="monospace" font-size="${fmt(lp.height)}" text-anchor="middle" dominant-baseline="central" fill="${color}">${escapeXml(c.refdes)}</text>`,
+        );
+      }
     }
 
     // board-level silk text on this side

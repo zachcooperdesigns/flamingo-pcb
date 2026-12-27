@@ -41,6 +41,7 @@ export type Op =
   | { op: 'editZone'; id: string; zone: Partial<Omit<Zone, 'id' | 'fill'>> }
   | { op: 'removeComponent'; refdes: string }
   | { op: 'setOutline'; outline: PathSeg[] }
+  | { op: 'setSilkRefdes'; show: boolean }
   | { op: 'addKeepout'; keepout: Omit<Keepout, 'id'> }
   | { op: 'addZone'; zone: Omit<Zone, 'id' | 'fill'> }
   | { op: 'addHole'; hole: Omit<MountingHole, 'id'> }
@@ -237,6 +238,13 @@ export function applyOp(b: Board, op: Op): OpResult | OpError {
 
     case 'setOutline': {
       board.outline = op.outline;
+      return ok(board, createdIds);
+    }
+
+    case 'setSilkRefdes': {
+      // Store only the non-default, so boards that never touch this keep their files unchanged.
+      if (op.show) delete board.silkRefdes;
+      else board.silkRefdes = false;
       return ok(board, createdIds);
     }
 

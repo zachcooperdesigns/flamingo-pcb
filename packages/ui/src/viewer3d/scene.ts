@@ -19,6 +19,7 @@ import type { Board, ComponentInst, PathSeg, Point } from '@flamingo/engine';
 import {
   bboxOf,
   componentLabelPlacement,
+  showsRefdesLabels,
   componentTransformPoints,
   fillAllZones,
   holeSlotCenterline,
@@ -59,6 +60,9 @@ const SILK_BOT = 0xe8b2a7;
 // ---------------------------------------------------------------------------
 
 export function componentHeight(c: ComponentInst): number {
+  // A real body height (mm) set on the part wins over the guess from its name.
+  const set = Number((c.fields as Record<string, unknown> | undefined)?.height);
+  if (Number.isFinite(set) && set > 0) return set;
   const r = c.refdes;
   const v = c.fields?.value ?? '';
   const fp = c.footprint.name ?? '';
@@ -372,13 +376,15 @@ function buildSilkGroup(board: Board): THREE.Group {
     // Refdes label — same pad-avoiding anchor as the Gerber legend / 2D
     // renderer (most footprints carry no text silk of their own, so without
     // this caps/resistors show no text at all in 3D).
-    const lp = componentLabelPlacement(board, c);
-    const label = buildSilkTextMesh(
-      { text: c.refdes, height: lp.height, at: lp.at, rotationDeg: lp.rotation, side: top ? 'top' : 'bottom' },
-      top ? SILK_TOP : SILK_BOT,
-      BOARD_T,
-    );
-    if (label) silk.add(label);
+    if (showsRefdesLabels(board)) {
+      const lp = componentLabelPlacement(board, c);
+      const label = buildSilkTextMesh(
+        { text: c.refdes, height: lp.height, at: lp.at, rotationDeg: lp.rotation, side: top ? 'top' : 'bottom' },
+        top ? SILK_TOP : SILK_BOT,
+        BOARD_T,
+      );
+      if (label) silk.add(label);
+    }
   }
   for (const line of board.silkLines) {
     stroke(line.start, line.end, line.width, line.layer !== 'B.Silk');

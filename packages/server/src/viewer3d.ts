@@ -23,6 +23,9 @@ import {
 export const BOARD_T = 1.6;
 
 export function componentHeight(c: ComponentInst): number {
+  // A real body height (mm) set on the part wins over the guess from its name.
+  const set = Number((c.fields as Record<string, unknown> | undefined)?.height);
+  if (Number.isFinite(set) && set > 0) return set;
   const r = c.refdes;
   const v = c.fields?.value ?? '';
   const fp = c.footprint.name ?? '';

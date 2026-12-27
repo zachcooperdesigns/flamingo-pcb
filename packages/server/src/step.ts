@@ -24,6 +24,7 @@ import type { Board, ComponentInst, Point } from '@flamingo/engine';
 import {
   capsulePolygon,
   componentLabelPlacement,
+  showsRefdesLabels,
   componentTransformPoints,
   componentTransformRotation,
   fillAllZones,
@@ -335,8 +336,10 @@ function detailSolids(board: Board, models: Map<string, MeshGroup[]>): Solid[] {
       }
     }
     // Refdes label, same anchor + stroke width as the Gerber legend.
-    const lp = componentLabelPlacement(board, c);
-    silkPolys(strokeText(c.refdes, lp.at, lp.height, lp.rotation, mirror), 0.15, top);
+    if (showsRefdesLabels(board)) {
+      const lp = componentLabelPlacement(board, c);
+      silkPolys(strokeText(c.refdes, lp.at, lp.height, lp.rotation, mirror), 0.15, top);
+    }
   }
   for (const line of board.silkLines) {
     silkStroke(line.start, line.end, line.width, line.layer !== 'B.Silk');

@@ -428,6 +428,11 @@ function solveBoard(board: Board): Map<string, ComponentLabelPlacement> {
  * `componentLabelPlacement(board, c)` — first collision-free candidate,
  * falling back to the geometric default when all candidates collide.
  */
+/** Whether the board prints component reference designators on its silkscreen (Board.silkRefdes, default true). */
+export function showsRefdesLabels(b: Board): boolean {
+  return b.silkRefdes !== false;
+}
+
 export function componentLabelPlacement(c: ComponentInst): ComponentLabelPlacement;
 export function componentLabelPlacement(board: Board, c: ComponentInst): ComponentLabelPlacement;
 export function componentLabelPlacement(

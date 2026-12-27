@@ -32,6 +32,7 @@ import {
   componentTransformPoints,
   componentTransformRotation,
   componentLabelPlacement,
+  showsRefdesLabels,
   fillAllZones,
   bufferPolygon,
   isSlot,
@@ -390,8 +391,10 @@ function buildSilk(b: Board, side: 'F' | 'B'): string {
     }
     // refdes label (upright, adjacent to the component body, pad-avoiding —
     // anchor shared with the SVG/canvas renderers and DRC)
-    const lp = componentLabelPlacement(b, comp);
-    strokes(strokeText(comp.refdes, lp.at, lp.height, lp.rotation, mirror), 0.15);
+    if (showsRefdesLabels(b)) {
+      const lp = componentLabelPlacement(b, comp);
+      strokes(strokeText(comp.refdes, lp.at, lp.height, lp.rotation, mirror), 0.15);
+    }
   }
 
   // Board-level silk text. B.Silk text is mirrored (x -> -x about its anchor,

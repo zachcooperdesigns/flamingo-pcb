@@ -60,6 +60,7 @@ export type { PolyGroup } from './geometry.js';
 export {
   componentBodyBBox,
   componentLabelPlacement,
+  showsRefdesLabels,
   componentLabelRect,
   COMPONENT_LABEL_HEIGHT_MM,
   COMPONENT_LABEL_GAP_MM,

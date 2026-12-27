@@ -9,7 +9,7 @@ board. See `README.md` for the human-facing overview and
 
 ```bash
 npm install && npm run build
-node packages/server/dist/cli.js serve board.flamingo   # prints "Flamingo v0.3.0 serving …"
+node packages/server/dist/cli.js serve board.flamingo   # prints "Flamingo v0.4.0 serving …"
 ```
 
 - Listens on loopback only (`127.0.0.1` and `::1`; `packages/server/src/listen.ts`):
@@ -45,7 +45,9 @@ node packages/server/dist/cli.js serve board.flamingo   # prints "Flamingo v0.3.
    `create_net_class` + `assign_net_class` set track width / clearance / via
    sizes per net.
 4. **Board features.** `add_zone` (copper pour), `add_mounting_hole`,
-   `add_silk_text`, `add_keepout`. `remove_item` by id.
+   `add_silk_text`, `add_keepout`. `remove_item` by id. `set_silk_labels`
+   (`show: false`) leaves every refdes label off the silkscreen on a board too
+   dense for them; the BOM and CPL still list every refdes.
    **Countersinks:** `add_mounting_hole` takes `countersink: { diameter,
    angle?, side }` (mm across at the board face, included angle in degrees,
    default 90, `top` or `bottom`) on a round hole, for a flat-head screw. It

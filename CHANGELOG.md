@@ -3,6 +3,23 @@
 Newest first. One entry per version: its date, what changed, and the tag or
 commit to go back to. Entries are never deleted.
 
+## 0.4.0 (2026-12-27)
+
+Tag `v0.4.0`. To go back: tag `v0.3.0`.
+
+- **Labels off for the whole board.** New MCP tool `set_silk_labels`: with
+  `show: false` the component labels (R12, C25…) are left off the silkscreen,
+  for boards too dense for them. They are dropped from the Gerber legend, the
+  renders, the 2D and 3D views, STEP and the silk-over-pad check. The BOM and
+  pick-and-place files still list every refdes. Footprint outline silk is not
+  affected. Default: on. The server now has 48 tools.
+- **Inner plane layers for the autorouter.** An inner layer whose pours all
+  belong to one net, or where one net covers more than half the board, is
+  handed to Freerouting as a power plane: it drops vias into the plane and
+  never routes tracks on it. Outer layers stay signal layers even with a pour.
+- **A part's real height.** A `height` field (mm) on a component sets its body
+  height in the 3D view and the STEP export, instead of the guess from its name.
+
 ## 0.3.0 (2026-12-27)
 
 Tag `v0.3.0`. To go back: tag `v0.2.0`.

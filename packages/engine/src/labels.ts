@@ -53,6 +53,8 @@
  */
 
 import type { Board, ComponentInst, Point } from './types.js';
+import { allSilkTexts } from './silkgroup.js';
+import { RULESETS } from './drc/rules.js';
 import {
   bboxOf,
   componentTransformPoints,
@@ -81,7 +83,9 @@ export type ComponentLabelPosition =
   | 'below-right'
   | 'below-left'
   | 'above-right'
-  | 'above-left';
+  | 'above-left'
+  // Explicit per-component override (ComponentInst.label.offset).
+  | 'pinned';
 
 export interface ComponentLabelPlacement {
   /** World-space CENTER of the label text (both axes). */
@@ -141,6 +145,25 @@ export function componentBodyBBox(c: ComponentInst): BBox {
   return bboxOf(pts);
 }
 
+/** True when the component's footprint silk items are suppressed (`silk.hidden`). */
+export function componentSilkHidden(c: ComponentInst): boolean {
+  return c.silk?.hidden === true;
+}
+
+/** True when the component's refdes label is suppressed (`label.hidden`). */
+export function componentLabelHidden(c: ComponentInst): boolean {
+  return c.label?.hidden === true;
+}
+
+/** The pinned placement from `label.offset`, or undefined when not pinned. */
+function pinnedPlacement(c: ComponentInst): ComponentLabelPlacement | undefined {
+  const off = c.label?.offset;
+  if (!off) return undefined;
+  const height = COMPONENT_LABEL_HEIGHT_MM;
+  const width = Math.max(1, c.refdes.length) * COMPONENT_LABEL_CHAR_ADVANCE * height;
+  return { at: { x: c.at.x + off.x, y: c.at.y + off.y }, rotation: 0, height, width, position: 'pinned' };
+}
+
 /** The placement for one named candidate position around `box`. */
 function placementAt(
   box: BBox,
@@ -175,6 +198,11 @@ function placementAt(
     case 'above-left':
       at = { x: box.minX - gap - width / 2, y: box.maxY + gap + height / 2 };
       break;
+    case 'pinned':
+      // Never a solver candidate (pinned placements come from pinnedPlacement);
+      // fall back to 'below' so the switch stays total.
+      at = { x: (box.minX + box.maxX) / 2, y: box.minY - gap - height / 2 };
+      break;
   }
   return { at, rotation: 0, height, width, position };
 }
@@ -193,7 +221,7 @@ function candidateOrder(c: ComponentInst, box: BBox): ComponentLabelPosition[] {
 /**
  * World-space axis-aligned body box of a component used as a label obstacle:
  * courtyard rings through the component transform, or pad outlines when the
- * footprint has no courtyard (mirrors viewer3d's `componentBox`). Returns null
+ * footprint has no courtyard (mirrors step.ts's `componentBox`). Returns null
  * for a footprint with no courtyard and no pads.
  */
 function componentObstacleBox(c: ComponentInst): BBox | null {
@@ -239,6 +267,9 @@ function inflate(r: BBox, m: number): BBox {
 const W_OUTLINE = 1000;
 const W_COMPONENT = 30;
 const W_LABEL = 12;
+/** Label inside a pad's silk-clip zone but off the body: cheapest fault, so a
+ * boxed-in label grazes a clip zone rather than sitting on a neighbour. */
+const W_CLIP = 4;
 
 /** Sample points of a rect (4 corners + 4 edge midpoints) for the outline test. */
 function rectSamplePoints(r: BBox): Point[] {
@@ -260,7 +291,7 @@ function rectSamplePoints(r: BBox): Point[] {
 interface SolveContext {
   outlinePoly: Point[] | null;
   /** Body box + owning refdes for every component with a body. */
-  bodies: { refdes: string; box: BBox }[];
+  bodies: { refdes: string; box: BBox; clip: BBox }[];
   /** Silk text rects per side (board-level SilkText + footprint text items):
    * a refdes label sitting on a hand-placed annotation ("VSYS" beside a test
    * point) is as unreadable as label-on-label, so they cost the same. */
@@ -287,11 +318,15 @@ function buildSolveContext(board: Board): SolveContext {
       outlinePoly = null; // malformed outline: skip containment scoring
     }
   }
-  const bodies: { refdes: string; box: BBox }[] = [];
+  const bodies: SolveContext['bodies'] = [];
+  // DRC notes a label that reaches within `silkToPad` of a pad (silk is clipped
+  // there; a silk-near-pad advisory). `clip` is the body grown until label margin + growth clears that;
+  // the extra 0.01 keeps an exact tie on the clear side.
+  const padClear = Math.max(0, (RULESETS[board.rules]?.silkToPad ?? 0) - SCORE_PAD) + 0.01;
   const silkTexts: SolveContext['silkTexts'] = { top: [], bottom: [] };
   for (const cc of board.components) {
     const box = componentObstacleBox(cc);
-    if (box) bodies.push({ refdes: cc.refdes, box });
+    if (box) bodies.push({ refdes: cc.refdes, box, clip: inflate(box, padClear) });
     for (const item of cc.footprint.silk) {
       if (item.kind !== 'text' || item.text.trim().length === 0) continue;
       const [at] = componentTransformPoints(cc, [item.at]);
@@ -299,7 +334,7 @@ function buildSolveContext(board: Board): SolveContext {
       silkTexts[cc.side === 'bottom' ? 'bottom' : 'top'].push(textBBox(at, rot, item.text.length, item.height));
     }
   }
-  for (const s of board.silk) {
+  for (const s of allSilkTexts(board)) {
     if (s.text.trim().length === 0) continue;
     silkTexts[s.layer === 'B.Silk' ? 'bottom' : 'top'].push(textBBox(s.at, s.rotation, s.text.length, s.height));
   }
@@ -327,6 +362,7 @@ function candidateCost(
   for (const body of ctx.bodies) {
     if (body.refdes === ownRefdes) continue; // never penalize the label's own body
     if (bboxOverlaps(rect, body.box)) cost += W_COMPONENT;
+    else if (bboxOverlaps(rect, body.clip)) cost += W_CLIP;
   }
   for (const lab of placedLabels) if (bboxOverlaps(rect, lab)) cost += W_LABEL;
   for (const t of ctx.silkTexts[side]) if (bboxOverlaps(rect, t)) cost += W_LABEL;
@@ -385,8 +421,23 @@ function solveBoard(board: Board): Map<string, ComponentLabelPlacement> {
     a.refdes < b.refdes ? -1 : a.refdes > b.refdes ? 1 : 0,
   );
   const result = new Map<string, ComponentLabelPlacement>();
+  // Pinned labels are fixed obstacles: commit them first so every auto label
+  // dodges them. Hidden labels never occupy space (they are still solved so
+  // callers get a placement, but are excluded from the obstacle set).
+  const occupies = (c: ComponentInst): boolean => !componentLabelHidden(c);
+  const pinned = new Set<string>();
   for (const c of ordered) {
-    const placedLabels = [...result.values()].map(labelBBox);
+    const p = pinnedPlacement(c);
+    if (p) {
+      result.set(c.refdes, p);
+      pinned.add(c.refdes);
+    }
+  }
+  for (const c of ordered) {
+    if (pinned.has(c.refdes)) continue;
+    const placedLabels = ordered
+      .filter((o) => o.refdes !== c.refdes && result.has(o.refdes) && occupies(o))
+      .map((o) => labelBBox(result.get(o.refdes)!));
     result.set(c.refdes, solveOne(c, ctx, placedLabels).placement);
   }
 
@@ -397,7 +448,10 @@ function solveBoard(board: Board): Map<string, ComponentLabelPlacement> {
   for (let sweep = 0; sweep < 3; sweep++) {
     let improved = false;
     for (const c of ordered) {
-      const others = ordered.filter((o) => o.refdes !== c.refdes).map((o) => labelBBox(result.get(o.refdes)!));
+      if (pinned.has(c.refdes)) continue;
+      const others = ordered
+        .filter((o) => o.refdes !== c.refdes && occupies(o))
+        .map((o) => labelBBox(result.get(o.refdes)!));
       const current = result.get(c.refdes)!;
       const currentCost = candidateCost(
         inflate(labelBBox(current), SCORE_PAD),
@@ -436,6 +490,9 @@ export function componentLabelPlacement(
 ): ComponentLabelPlacement {
   const c = maybeComp ?? (boardOrComp as ComponentInst);
   const board = maybeComp ? (boardOrComp as Board) : undefined;
+
+  const pinnedP = pinnedPlacement(c);
+  if (pinnedP) return pinnedP;
 
   if (!board) {
     const height = COMPONENT_LABEL_HEIGHT_MM;

@@ -3,10 +3,9 @@
  * Units: mm
  */
 
-import type { Board, Point } from '../types.js';
-import { copperLayersOf, padCopperLayers } from '../layers.js';
-import { expandTrack, padOutline } from '../geometry.js';
-import type { PolyGroup } from '../geometry.js';
+import type { Board } from '../types.js';
+import { boardThickness, copperLayersOf, padCopperLayers } from '../layers.js';
+import { expandTrack, padOutline, allHoles, holeSlotCenterline, capsulePolygon, groupFillRings, countersinkRadiusOn } from '../geometry.js';
 import { RULESETS } from './rules.js';
 import type { RuleSet } from './rules.js';
 import type { CopperItem, DrcViolation } from './types.js';
@@ -20,8 +19,9 @@ import { check as viaDiameterCheck } from './checks/viaDiameter.js';
 import { check as copperToEdgeCheck } from './checks/copperToEdge.js';
 import { check as keepoutCheck } from './checks/keepout.js';
 import { check as holeToHoleCheck } from './checks/holeToHole.js';
+import { check as countersinkCheck } from './checks/countersink.js';
 import { check as courtyardOverlapCheck } from './checks/courtyardOverlap.js';
-import { check as silkOverPadCheck } from './checks/silkOverPad.js';
+import { check as silkOverPadCheck, clipAdvisories as silkClipAdvisories } from './checks/silkOverPad.js';
 import { check as unconnectedCheck } from './checks/unconnected.js';
 import { check as outlineCheck } from './checks/outline.js';
 import { check as bomCommentCheck } from './checks/bomComment.js';
@@ -31,44 +31,11 @@ export { RULESETS } from './rules.js';
 export type { DrcViolation, CopperItem } from './types.js';
 
 export { circlePolygon } from './util.js';
+export { groupFillRings } from '../geometry.js';
 
 function netOfPin(b: Board, pinRef: string): string {
   const net = b.nets.find((n) => n.pins.includes(pinRef));
   return net ? net.name : '';
-}
-
-/** Signed area of a ring (CCW positive, y-up). */
-function ringSignedArea(pts: Point[]): number {
-  let s = 0;
-  const n = pts.length;
-  for (let i = 0; i < n; i++) {
-    const a = pts[i];
-    const b = pts[(i + 1) % n];
-    s += a.x * b.y - b.x * a.y;
-  }
-  return s / 2;
-}
-
-/**
- * Decode a zone's winding-encoded fill (see zonefill.ts) into polygons-with-
- * holes. A CCW ring (signedArea > 0) opens a new solid group; a CW ring
- * (signedArea < 0) is a hole of the most recently opened group — matching the
- * documented "outer, then its holes" ordering. Defensive: a hole appearing
- * before any outer, or a degenerate ring, is skipped rather than trusted.
- */
-export function groupFillRings(fill: Point[][]): PolyGroup[] {
-  const groups: PolyGroup[] = [];
-  for (const ring of fill) {
-    if (ring.length < 3) continue; // degenerate
-    const area = ringSignedArea(ring);
-    if (area > 0) {
-      groups.push({ outer: ring, holes: [] });
-    } else if (area < 0) {
-      if (groups.length === 0) continue; // hole before any outer — contract violation, skip
-      groups[groups.length - 1].holes.push(ring);
-    }
-  }
-  return groups;
 }
 
 /**
@@ -104,6 +71,21 @@ export function buildCopperItems(b: Board): CopperItem[] {
     }
   }
 
+  for (const h of allHoles(b)) {
+    const { start, end } = holeSlotCenterline(h);
+    const r = (h.plated ? h.padDiameter : h.drill) / 2;
+    const polygon = capsulePolygon(start, end, r);
+    for (const layer of cu) {
+      // A countersink removes the board out to its own radius on the layers it cuts.
+      const cs = countersinkRadiusOn(h, layer, boardThickness(b));
+      if (cs > r) {
+        items.push({ kind: 'hole', net: '', ref: h.id, polygon: capsulePolygon(start, end, cs), layer, plated: h.plated, countersink: true });
+      } else {
+        items.push({ kind: 'hole', net: '', ref: h.id, polygon, layer, plated: h.plated });
+      }
+    }
+  }
+
   for (const z of b.zones) {
     if (z.fill && z.fill.length > 0) {
       // Winding-encoded fill: decode into outer+holes so hole rings (knockouts
@@ -131,12 +113,21 @@ const CHECKS: CheckFn[] = [
   copperToEdgeCheck,
   keepoutCheck,
   holeToHoleCheck,
+  countersinkCheck,
   courtyardOverlapCheck,
   silkOverPadCheck,
   unconnectedCheck,
   outlineCheck,
   bomCommentCheck,
 ];
+
+/**
+ * Findings worth a look that never gate an export: silk text that reaches the
+ * clearance band around a pad without touching the pad.
+ */
+export function runDrcAdvisories(b: Board): DrcViolation[] {
+  return silkClipAdvisories(b, RULESETS[b.rules], buildCopperItems(b));
+}
 
 /** Run every DRC check against `b` and concatenate their violations. */
 export function runDRC(b: Board): DrcViolation[] {

@@ -9,12 +9,14 @@ board. See `README.md` for the human-facing overview and
 
 ```bash
 npm install && npm run build
-node packages/server/dist/cli.js serve board.flamingo   # prints "Flamingo v0.1.0 serving …"
+node packages/server/dist/cli.js serve board.flamingo   # prints "Flamingo v0.3.0 serving …"
 ```
 
+- Listens on loopback only (`127.0.0.1` and `::1`; `packages/server/src/listen.ts`):
+  the API has no login, so it must never be bound to every interface.
 - Serves the live UI at `http://flamingopcb.localhost:4242`, streams board changes over
   `/ws`, and exposes the MCP endpoint at `/mcp`.
-- `.mcp.json` (repo root) wires the `flamingo` MCP server to `/mcp` — its **34
+- `.mcp.json` (repo root) wires the `flamingo` MCP server to `/mcp` — its **47
   tools are available only while the server is running**. Start the server
   first, then use the tools.
 - Every `serve` registers in `~/.flamingo/servers/` under its board file's slug (or
@@ -24,6 +26,12 @@ node packages/server/dist/cli.js serve board.flamingo   # prints "Flamingo v0.1.
   shows them. Code: `packages/server/src/registry.ts`, `router.ts`.
 - Port override: `FLAMINGO_PORT`. Autoroute timeout override:
   `FLAMINGO_ROUTE_TIMEOUT_MS` (default 300000).
+- **Desktop app tabs:** the Mac app opens each board in its own native tab,
+  each with its own server + MCP endpoint (ports scanned up from 4242, kept
+  stable per project across relaunches). On open it writes the board's MCP URL
+  into the project folder's `.mcp.json`, so a Claude Code session started in
+  that folder connects to that board automatically — separate sessions can
+  drive separate boards concurrently.
 
 ## Design workflow (tool names)
 
@@ -35,17 +43,44 @@ node packages/server/dist/cli.js serve board.flamingo   # prints "Flamingo v0.1.
    `~/.flamingo/datasheets/`, plus a copy into the board's `datasheets/` dir) —
    read it before stating any specs.
 2. **Lay out.** `new_board` (2/4/6 layers) → `set_board_outline` (rect with
-   `cornerRadius`, polygon, or raw path) → `place_component` / `move_component`.
+   `cornerRadius`, polygon, or raw path) → `set_board_thickness` (mm, when it
+   is not 1.6) → `set_board_mask` (`white`, when the mask is not purple: the
+   3D view and STEP exports draw it, with black silk) → `place_component` / `move_component`.
 3. **Connect.** `connect_pins` (net + `REFDES.PAD` refs) builds nets.
    `create_net_class` + `assign_net_class` set track width / clearance / via
    sizes per net.
 4. **Board features.** `add_zone` (copper pour), `add_mounting_hole`,
    `add_silk_text`, `add_keepout`. `remove_item` by id.
+   **Countersinks:** `add_mounting_hole` takes `countersink: { diameter,
+   angle?, side }` (mm across at the board face, included angle in degrees,
+   default 90, `top` or `bottom`) on a round hole, for a flat-head screw. It
+   is drawn as a dashed circle in 2D, cut into the board in the 3D view and
+   both STEP exports, kept clear of pour copper, and `run_drc` flags copper in
+   it (`clearance`: on that face and on every inner layer, since boards carry
+   no stackup) and any courtyard on that face over it (`courtyard-overlap`).
+   The drill files cannot hold a countersink: `export_fab` drills the hole
+   plain and lists the countersinks in its reply and in
+   `<board>-countersinks.txt` inside `gerbers.zip` for the board house. To
+   change a hole, `remove_item` it (ids are in `get_board_state`) and add it
+   again, or edit it in the UI's hole inspector.
+   **Silk graphics:** `add_silk_graphic` imports an SVG (file path or inline)
+   as one editable *silk group* -- filled shapes become real filled Gerber
+   regions (no hatching), strokes become lines. `edit_silk_group` moves /
+   resizes (width, height or scale, about the centre) / rotates / mirrors /
+   re-layers a group and edits the text inside it; `group_silk` and
+   `ungroup_silk` combine or explode silk items. An `add_silk_line` polyline
+   is stored as one group. In the UI, drag a group to move it, drag a corner
+   to resize, drag the knob to rotate (Shift snaps 15°), Shift-click or box-
+   select silk then ⌘G to group (⌘⇧G ungroups) -- in the 2D *and* 3D views.
+   Drop an `.svg` onto the board to import it.
 5. **Route.** `autoroute` (Freerouting; `passes`, optional `nets`). `unroute` /
    `get_ratsnest` to iterate.
 6. **Check.** `run_drc` returns violations as data (never a tool error).
 7. **Export.** `export_fab` writes `gerbers.zip` + `bom.csv` + `cpl.csv`
    (+ `board.render.svg`) for JLCPCB.
+
+`export_schematic` writes `<board>-schematic.svg` and `.png`: a schematic
+generated from the netlist, for documentation (see "Schematic" below).
 
 `screenshot` renders a PNG whenever you want to see the board. `get_board_state`
 / `describe_connections` give text summaries. `undo` / `redo` walk the op log.
@@ -68,6 +103,39 @@ node packages/server/dist/cli.js serve board.flamingo   # prints "Flamingo v0.1.
   different Comments. Per-instance context ("I2C pull-up on SDA", "warm
   channel") goes in `role`, which never reaches the BOM. Enforced by the
   `bom-comment-conflict` DRC check.
+- **CPL rotation:** top side is the board rotation; bottom side is
+  `360 - rotation` (the angle seen from the bottom face). If JLC's placement
+  preview shows a part turned, fix that one part with `set_cpl_rotation`
+  (offset in degrees, CPL only, the board is untouched) rather than rotating
+  the footprint.
+- **Paste overrides:** `set_pad_paste` with `paste: false` leaves an SMD pad
+  bare (test / pogo pads); `paste: true` on a through pad is paste-in-hole.
+
+## Schematic (generated, never drawn)
+
+A board has no schematic file. `export_schematic` (MCP), `GET
+/api/export.schematic[?format=png]` and the export modal's Schematic format
+(E, then Schematic; SVG or PNG under its options) all draw
+one from `board.nets` on the spot (`packages/engine/src/schematic/`):
+
+- Parts with three or more pins, and connectors/switches/test points whatever
+  their pin count, are **blocks**: the part's EasyEDA symbol
+  (`parseEasyedaSymbol` in `packages/parts`) with a net label, ground symbol
+  or supply bar on every connected pin, and a cross on pads with no net.
+- Two-pin parts are **wired**: a signal net shared by 2 to 8 of them becomes
+  a wire carrying the net name, with parts hanging up to their supply, down
+  to ground, or continuing in series. Parts between one supply and ground are
+  drawn side by side as a ladder. Each small circuit sits under the block it
+  shares most signal nets with (pure supply parts: the nearest block on that
+  supply on the PCB).
+- Nets that span blocks are joined **by name**. So the schematic is only as
+  readable as the net names, `value` and `role` fields: name nets for what
+  they carry before exporting.
+- Ground and supply nets are recognised by name (`GND`, `AGND`, `VSS`; `3V3`,
+  `+12V`, `VCC`, `VBUS`, `VIN_RAW`...) or by a net class named like
+  `power`/`supply` (`netKind` in `schematic/build.ts`).
+- A part with no LCSC symbol, or whose symbol lacks a connected pad number,
+  is drawn as a generic box; the tool reply lists those.
 
 ## Stock check (part of DRC)
 

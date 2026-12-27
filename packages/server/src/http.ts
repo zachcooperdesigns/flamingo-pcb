@@ -1,31 +1,35 @@
 import http from 'node:http';
+import { existsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ZipArchive } from 'archiver';
 import { WebSocket, WebSocketServer } from 'ws';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import type { Board, Op, RenderOpts } from '@flamingo/engine';
-import { fillAllZones, parseBoard, planZoneStitching, ratsnest, renderSVG, runDRC, splitLabelLayers } from '@flamingo/engine';
-import { exportFab, generateBOM, generateCPL, generateGerbers } from '@flamingo/fab';
+import type { Board, Op } from '@flamingo/engine';
+import { boardThickness, fillAllZones, parseBoard, renderSVG } from '@flamingo/engine';
+import { generateBOM, generateCPL, generateGerbers, zipFiles } from '@flamingo/fab';
 import type { Model3d } from '@flamingo/parts';
-import { extractModel3d, fetchJlcStock, fetchPart, readCache, searchParts } from '@flamingo/parts';
+import { extractModel3d, fetchJlcStock, fetchPart, fetchSymbol, readCache, searchParts } from '@flamingo/parts';
 import { runAutorouteBroadcast } from './autoroute.js';
 import { Doc } from './document.js';
+import { listenLocal } from './listen.js';
+import { ROUTER_DOMAIN } from './registry.js';
 import type { McpContext, PartsApi } from './mcp.js';
-import { createMcpServer, resolveFabOutDir } from './mcp.js';
+import { boardSearchRoots, createMcpServer, runDrcWithStock, symbolLoader } from './mcp.js';
 import type { RouteRunner } from './route.js';
 import { defaultRouteRunner } from './route.js';
 import type { ScreenshotOpts } from './screenshot.js';
 import { renderPNG } from './screenshot.js';
-import { render3dHtml } from './viewer3d.js';
-import { exportStep, exportStepDetail } from './step.js';
+import { exportStep, exportStepDetail, stepHasSolids } from './step.js';
+import { exportDxf, exportSvg } from './drawing.js';
+import type { ExportFormat, ExportQuery } from './export-opts.js';
+import { exportFileName, parseExportQuery } from './export-opts.js';
+import { boardSchematic, schematicFileBase, schematicPng } from './schematic.js';
 import { parseObjMesh, placeMeshGroups } from './objmesh.js';
 import type { MeshGroup } from './objmesh.js';
-import { BOARD_T } from './viewer3d.js';
 import { ACCESSORY_OBJ_RE, loadAccessories, loadAccessoryObj } from './accessories.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -62,6 +66,28 @@ function mimeFor(path: string): string {
   return MIME_TYPES[extname(path)] ?? 'application/octet-stream';
 }
 
+/**
+ * CSRF guard shared by the mutating HTTP routes and the /ws upgrade: browsers
+ * attach an Origin header on cross-site requests (including a "simple"
+ * text/plain form POST, which needs no CORS preflight), so rejecting any
+ * request that names a non-local origin stops a malicious page from driving
+ * board mutations through a victim's open localhost session. A request with
+ * no Origin header at all (curl, an MCP client, the Electron app's own
+ * same-origin fetches) is allowed through. Flamingo's own page is also served
+ * at `<project>.flamingopcb.localhost` (see router.ts), so that domain and its
+ * subdomains count as local; other `*.localhost` names do not.
+ */
+function isAllowedOrigin(origin: string | undefined): boolean {
+  if (!origin) return true;
+  try {
+    const { hostname } = new URL(origin);
+    if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]') return true; // WHATWG URL keeps IPv6 brackets
+    return hostname === ROUTER_DOMAIN || hostname.endsWith(`.${ROUTER_DOMAIN}`);
+  } catch {
+    return false;
+  }
+}
+
 function sendJSON(res: ServerResponse, status: number, body: unknown): void {
   const data = JSON.stringify(body);
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
@@ -77,15 +103,6 @@ function sendNotFound(res: ServerResponse): void {
   sendJSON(res, 404, { ok: false, error: 'not found' });
 }
 
-async function pathExists(p: string): Promise<boolean> {
-  try {
-    await stat(p);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     let data = '';
@@ -99,7 +116,7 @@ function readBody(req: IncomingMessage): Promise<string> {
 
 /** Serve uiDistDir at '/' if it exists, else a placeholder page. Returns true if handled. */
 async function serveStatic(pathname: string, res: ServerResponse, uiDistDir: string): Promise<boolean> {
-  const uiDistExists = await pathExists(uiDistDir);
+  const uiDistExists = existsSync(uiDistDir);
   if (!uiDistExists) {
     if (pathname === '/') {
       sendHTML(res, 200, PLACEHOLDER_HTML);
@@ -131,11 +148,6 @@ async function serveStatic(pathname: string, res: ServerResponse, uiDistDir: str
       return false;
     }
   }
-}
-
-/** Directories /api/projects lists boards from (and /api/open may open from). */
-function boardSearchRoots(ctx: McpContext): string[] {
-  return [...new Set([resolve(ctx.projectDir), resolve(process.cwd())])];
 }
 
 const SCAN_SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'fab', 'fixtures']);
@@ -227,34 +239,49 @@ async function loadModelObj(uuid: string): Promise<Buffer> {
   return data;
 }
 
+/** A component's own model file (ComponentInst.model), shaped like an EasyEDA model ref. Null when it has none, the board has no folder yet, or the path leaves that folder. */
+async function ownModel(doc: Doc, c: Board['components'][number]): Promise<(Pick<Model3d, 'uuid' | 'originMm' | 'zMm' | 'rotationDeg'> & { path: string }) | null> {
+  if (!c.model || !doc.filePath) return null;
+  const dir = dirname(resolve(doc.filePath));
+  const path = resolve(dir, c.model.file);
+  if (!path.startsWith(dir + sep) || extname(path).toLowerCase() !== '.obj') return null;
+  const at = await stat(path).catch(() => null);
+  if (!at) return null;
+  // the viewer keeps a parsed model by `uuid`: the file's date in it makes an edited file a new one
+  return { uuid: `file:${c.model.file}:${at.mtimeMs}`, path, originMm: c.model.originMm ?? { x: 0, y: 0 }, zMm: c.model.zMm ?? 0, rotationDeg: c.model.rotationDeg ?? { x: 0, y: 0, z: 0 } };
+}
+
 /**
  * World-placed per-material mesh groups for every component whose part has a
  * 3D model (refdes → groups), for the detail STEP export. Parts that can't
  * resolve are simply omitted (they fall back to courtyard blocks).
  */
-async function collectDetailModels(board: Board): Promise<Map<string, MeshGroup[]>> {
+async function collectDetailModels(doc: Doc): Promise<Map<string, MeshGroup[]>> {
+  const board = doc.board;
   const byLcsc = new Map<string, Model3d | null>();
   const parsedByUuid = new Map<string, MeshGroup[]>();
   const out = new Map<string, MeshGroup[]>();
   for (const c of board.components) {
-    if (!c.lcsc) continue;
-    let m = byLcsc.get(c.lcsc);
+    const own = await ownModel(doc, c);
+    if (!own && !c.lcsc) continue;
+    let m: Pick<Model3d, 'uuid' | 'originMm' | 'zMm' | 'rotationDeg'> | null | undefined = own ?? byLcsc.get(c.lcsc);
     if (m === undefined) {
-      m = await loadModel3d(c.lcsc);
-      byLcsc.set(c.lcsc, m);
+      const fetched = await loadModel3d(c.lcsc);
+      byLcsc.set(c.lcsc, fetched);
+      m = fetched;
     }
     if (!m) continue;
     let groups = parsedByUuid.get(m.uuid);
     if (groups === undefined) {
       try {
-        groups = parseObjMesh((await loadModelObj(m.uuid)).toString('utf8'));
+        groups = parseObjMesh((own ? await readFile(own.path) : await loadModelObj(m.uuid)).toString('utf8'));
       } catch {
         groups = []; // download failed: courtyard-block fallback
       }
       parsedByUuid.set(m.uuid, groups);
     }
     if (groups.length === 0) continue;
-    out.set(c.refdes, placeMeshGroups(groups, m, { at: c.at, rotation: c.rotation, side: c.side }, BOARD_T));
+    out.set(c.refdes, placeMeshGroups(groups, m, { at: c.at, rotation: c.rotation, side: c.side }, boardThickness(board)));
   }
 
   // Accessories (e.g. a card in its socket) join their component's groups.
@@ -272,39 +299,11 @@ async function collectDetailModels(board: Board): Promise<Map<string, MeshGroup[
         parsedByFile.set(a.obj, groups);
       }
       if (groups.length === 0) continue;
-      const placed = placeMeshGroups(groups, a, { at: c.at, rotation: c.rotation, side: c.side }, BOARD_T);
+      const placed = placeMeshGroups(groups, a, { at: c.at, rotation: c.rotation, side: c.side }, boardThickness(board));
       out.set(c.refdes, [...(out.get(c.refdes) ?? []), ...placed]);
     }
   }
   return out;
-}
-
-/**
- * Stream the fab fileset as one zip with the Gerber/drill files at TOP level
- * (plus bom.csv / cpl.csv / board.render.svg alongside). JLCPCB's uploader
- * ignores non-Gerber extras but can NOT see inside a nested zip — the old
- * bundle-around-gerbers.zip shape read as "no layers found" when uploaded
- * as-is. Resolves once fully flushed.
- */
-function streamFabZip(files: Map<string, string>, res: ServerResponse): Promise<void> {
-  return new Promise((resolveP, reject) => {
-    const archive = new ZipArchive({ zlib: { level: 9 } });
-    let done = false;
-    const finish = (): void => {
-      if (!done) {
-        done = true;
-        resolveP();
-      }
-    };
-    archive.on('error', reject);
-    // 'finish' fires once the response is fully flushed; 'close' covers a client
-    // that aborts mid-download.
-    res.on('finish', finish);
-    res.on('close', finish);
-    archive.pipe(res);
-    for (const [name, content] of files) archive.append(content, { name });
-    void archive.finalize();
-  });
 }
 
 async function handleApi(
@@ -320,9 +319,17 @@ async function handleApi(
   // drain it so the connection can be reused instead of stalling on unread data.
   const readsBody =
     method === 'POST' &&
-    (pathname === '/api/op' || pathname === '/api/export' || pathname === '/api/route' || pathname === '/api/open');
+    (pathname === '/api/op' || pathname === '/api/route' || pathname === '/api/open');
   if (!readsBody) {
     req.resume();
+  }
+
+  // Every /api/* POST mutates the board (there are no read-only ones) -- gate
+  // them all here, once, instead of per-route, per the CSRF guard above.
+  if (method === 'POST' && !isAllowedOrigin(req.headers.origin)) {
+    req.resume();
+    sendJSON(res, 403, { ok: false, error: 'cross-origin request rejected' });
+    return true;
   }
 
   if (method === 'GET' && pathname === '/api/board') {
@@ -331,6 +338,12 @@ async function handleApi(
   }
 
   if (method === 'POST' && pathname === '/api/op') {
+    const contentType = req.headers['content-type'] ?? '';
+    if (!contentType.toLowerCase().includes('application/json')) {
+      req.resume();
+      sendJSON(res, 400, { ok: false, error: 'content-type must be application/json' });
+      return true;
+    }
     const raw = await readBody(req);
     let body: unknown;
     try {
@@ -364,36 +377,15 @@ async function handleApi(
     return true;
   }
 
-  if (method === 'GET' && pathname === '/api/ratsnest') {
-    sendJSON(res, 200, ratsnest(doc.board));
-    return true;
-  }
-
   if (method === 'GET' && pathname === '/api/drc') {
     // Run on the *filled* board, matching the export gate: the raw zone
     // outline polygon overlaps every non-pour-net pad, so an unfilled check
-    // would drown real findings in zone-clearance noise.
+    // would drown real findings in zone-clearance noise. Shares runDrcWithStock
+    // with the export_fab MCP tool and /api/export.fab below so the UI, MCP,
+    // and fab download all gate on exactly the same checks (geometry + stock).
     const board = doc.board.zones.length > 0 ? fillAllZones(doc.board) : doc.board;
-    sendJSON(res, 200, { ok: true, violations: runDRC(board) });
-    return true;
-  }
-
-  if (method === 'GET' && pathname === '/api/render.svg') {
-    const opts: RenderOpts = {};
-    const layersParam = url.searchParams.get('layers');
-    const rawLayers = layersParam
-      ? layersParam.split(',').map((s) => s.trim()).filter(Boolean)
-      : undefined;
-    const split = splitLabelLayers(rawLayers);
-    opts.layers = split.layers;
-    opts.showPadLabels = split.showPadLabels;
-    opts.showNetLabels = split.showNetLabels;
-    const highlightNet = url.searchParams.get('highlightNet');
-    if (highlightNet) opts.highlightNet = highlightNet;
-    const boardToRender = doc.board.zones.length > 0 ? fillAllZones(doc.board) : doc.board;
-    const svg = renderSVG(boardToRender, opts);
-    res.writeHead(200, { 'content-type': 'image/svg+xml' });
-    res.end(svg);
+    const { violations, advisories } = await runDrcWithStock(ctx, board);
+    sendJSON(res, 200, { ok: true, violations, advisories });
     return true;
   }
 
@@ -432,44 +424,6 @@ async function handleApi(
     const png = renderPNG(doc.board, opts);
     res.writeHead(200, { 'content-type': 'image/png' });
     res.end(png);
-    return true;
-  }
-
-  if (method === 'POST' && pathname === '/api/export') {
-    const raw = await readBody(req);
-    let body: unknown = {};
-    if (raw) {
-      try {
-        body = JSON.parse(raw);
-      } catch {
-        sendJSON(res, 400, { ok: false, error: 'invalid JSON body' });
-        return true;
-      }
-    }
-    const outDirRaw = typeof body === 'object' && body !== null ? (body as { outDir?: unknown }).outDir : undefined;
-    if (outDirRaw !== undefined && typeof outDirRaw !== 'string') {
-      sendJSON(res, 400, { ok: false, error: 'outDir must be a string' });
-      return true;
-    }
-
-    const filled = fillAllZones(doc.board);
-    const violations = runDRC(filled);
-    if (violations.length > 0) {
-      sendJSON(res, 400, {
-        ok: false,
-        error: 'DRC violations present; export refused',
-        violations,
-      });
-      return true;
-    }
-
-    const targetDir = resolveFabOutDir(ctx, outDirRaw);
-    try {
-      const result = await exportFab(doc.board, targetDir);
-      sendJSON(res, 200, { ok: true, outDir: targetDir, ...result });
-    } catch (err) {
-      sendJSON(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
-    }
     return true;
   }
 
@@ -515,45 +469,73 @@ async function handleApi(
     return true;
   }
 
-  if (method === 'POST' && pathname === '/api/stitch') {
-    // Plan + apply stitching vias for orphaned pour islands (also runs
-    // automatically as the last step of POST /api/route).
+  if (method === 'GET' && pathname === '/api/export.schematic') {
+    // The schematic generated from the netlist (export modal, "Schematic").
+    // SVG by default; ?format=png for a raster copy.
+    const format = url.searchParams.get('format') ?? 'svg';
+    if (format !== 'svg' && format !== 'png') {
+      sendJSON(res, 400, { ok: false, error: `format must be svg or png (got "${format}")` });
+      return true;
+    }
+    if (doc.board.components.length === 0) {
+      sendJSON(res, 400, { ok: false, error: 'The board has no components to draw' });
+      return true;
+    }
     try {
-      const plan = planZoneStitching(doc.board);
-      if (plan.vias.length > 0) {
-        const r = doc.apply({ op: 'addTracks', tracks: [], vias: plan.vias });
-        if (!r.ok) {
-          sendJSON(res, 400, r);
-          return true;
-        }
-      }
-      sendJSON(res, 200, {
-        ok: true,
-        stitchedVias: plan.vias.length,
-        vias: plan.vias.map((v) => ({ at: v.at, net: v.net })),
-        unstitchedIslands: plan.unfixed,
-        ignoredSlivers: plan.ignoredSlivers,
+      const result = await boardSchematic(doc.board, symbolLoader(ctx));
+      const body = format === 'png' ? schematicPng(result) : Buffer.from(result.svg, 'utf8');
+      res.writeHead(200, {
+        'content-type': format === 'png' ? 'image/png' : 'image/svg+xml',
+        'content-disposition': `attachment; filename="${schematicFileBase(doc.board.name)}.${format}"`,
+        'content-length': body.length,
       });
+      res.end(body);
     } catch (err) {
       sendJSON(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
     }
     return true;
   }
 
-  if (method === 'GET' && pathname === '/api/export.step') {
-    // ?mode=detail adds copper/silk/real component meshes; default is blocks.
-    const detail = url.searchParams.get('mode') === 'detail';
+  const exportMatch = method === 'GET' ? /^\/api\/export\.(step|dxf|svg)$/.exec(pathname) : null;
+  if (exportMatch) {
+    // Mechanical exports, driven by the UI's export modal:
+    //   ?detail=hd (step; `mode=detail` also works) adds copper/silk/real meshes
+    //   &include=board,comps,vias,pth,mnt   (default: all)
+    //   &side=top|bottom|both (step)  &layers=single|layered (dxf)  &units=mm|in (dxf/svg)
+    const format = exportMatch[1] as ExportFormat;
+    let q: ExportQuery;
     try {
-      const step = detail
-        ? exportStepDetail(doc.board, await collectDetailModels(doc.board))
-        : exportStep(doc.board);
-      const fileName = `${doc.board.name.replace(/[^\w.-]+/g, '_') || 'board'}${detail ? '.detail' : ''}.step`;
+      q = parseExportQuery(url.searchParams);
+    } catch (err) {
+      sendJSON(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      return true;
+    }
+    try {
+      let body: string;
+      let contentType: string;
+      if (format === 'step') {
+        const opts = { include: q.include, side: q.side };
+        body = q.detail
+          ? exportStepDetail(doc.board, q.include.comps ? await collectDetailModels(doc) : new Map(), opts)
+          : exportStep(doc.board, opts);
+        if (!stepHasSolids(body)) {
+          throw new Error('Nothing to export: the board has no outline, or the selected elements have no geometry');
+        }
+        contentType = 'application/step';
+      } else if (format === 'dxf') {
+        body = exportDxf(doc.board, { include: q.include, layers: q.layers, units: q.units });
+        contentType = 'application/dxf';
+      } else {
+        body = exportSvg(doc.board, { include: q.include, units: q.units });
+        contentType = 'image/svg+xml';
+      }
+      const fileName = exportFileName(doc.board.name, format, q);
       res.writeHead(200, {
-        'content-type': 'application/step',
+        'content-type': contentType,
         'content-disposition': `attachment; filename="${fileName}"`,
-        'content-length': Buffer.byteLength(step),
+        'content-length': Buffer.byteLength(body),
       });
-      res.end(step);
+      res.end(body);
     } catch (err) {
       sendJSON(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
     }
@@ -573,16 +555,18 @@ async function handleApi(
       rotationDeg: Model3d['rotationDeg'];
     }> = {};
     for (const c of doc.board.components) {
-      if (!c.lcsc) continue;
-      let m = byLcsc.get(c.lcsc);
+      const own = await ownModel(doc, c);
+      if (!own && !c.lcsc) continue;
+      let m: Pick<Model3d, 'uuid' | 'originMm' | 'zMm' | 'rotationDeg'> | null | undefined = own ?? byLcsc.get(c.lcsc);
       if (m === undefined) {
-        m = await loadModel3d(c.lcsc);
-        byLcsc.set(c.lcsc, m);
+        const fetched = await loadModel3d(c.lcsc);
+        byLcsc.set(c.lcsc, fetched);
+        m = fetched;
       }
       if (!m) continue;
       models[c.refdes] = {
         uuid: m.uuid,
-        objUrl: `/api/model/${m.uuid}.obj`,
+        objUrl: own ? `/api/model-file?refdes=${encodeURIComponent(c.refdes)}` : `/api/model/${m.uuid}.obj`,
         originMm: m.originMm,
         zMm: m.zMm,
         rotationDeg: m.rotationDeg,
@@ -630,6 +614,19 @@ async function handleApi(
     return true;
   }
 
+  if (method === 'GET' && pathname === '/api/model-file') {
+    // A component's own model file (ComponentInst.model), by refdes: the path never comes from the request.
+    const comp = doc.board.components.find((c) => c.refdes === url.searchParams.get('refdes'));
+    const own = comp ? await ownModel(doc, comp) : null;
+    if (!own) {
+      sendJSON(res, 404, { ok: false, error: 'that component has no model file' });
+      return true;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(await readFile(own.path));
+    return true;
+  }
+
   if (method === 'GET' && pathname.startsWith('/api/model/') && pathname.endsWith('.obj')) {
     const uuid = pathname.slice('/api/model/'.length, -'.obj'.length);
     if (!MODEL_UUID_RE.test(uuid)) {
@@ -652,17 +649,19 @@ async function handleApi(
   }
 
   if (method === 'GET' && pathname === '/api/export.fab') {
-    // DRC-gated fab download (mirrors POST /api/export's gate). ?waive=1 bypasses
-    // the gate like the export_fab MCP tool's waiveDrc; violations are still
-    // computed but not fatal. Streams a single zip of the fab fileset.
+    // DRC + stock gated fab download (mirrors the export_fab MCP tool's gate,
+    // via the shared runDrcWithStock). ?waive=1 bypasses the gate like
+    // waiveDrc; violations are still computed but not fatal. Streams a single
+    // zip of the fab fileset.
     const waive = url.searchParams.get('waive') === '1';
     const filled = fillAllZones(doc.board);
-    const violations = runDRC(filled);
+    const { violations, advisories } = await runDrcWithStock(ctx, filled);
     if (violations.length > 0 && !waive) {
       sendJSON(res, 400, {
         ok: false,
         error: 'DRC violations present; export refused',
         violations,
+        advisories,
       });
       return true;
     }
@@ -678,7 +677,7 @@ async function handleApi(
         'content-type': 'application/zip',
         'content-disposition': `attachment; filename="${fileName}"`,
       });
-      await streamFabZip(files, res);
+      res.end(zipFiles(files));
     } catch (err) {
       if (!res.headersSent) {
         sendJSON(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -810,12 +809,6 @@ function makeRequestListener(
           return;
         }
         req.resume(); // static/unknown routes never read the body
-        if (method === 'GET' && pathname === '/3d') {
-          // Regenerated from the live board on every request.
-          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-          res.end(render3dHtml(ctx.doc.board));
-          return;
-        }
         if (method === 'GET' || method === 'HEAD') {
           const served = await serveStatic(pathname, res, uiDistDir);
           if (served) return;
@@ -829,11 +822,26 @@ function makeRequestListener(
 }
 
 function attachWebSocket(doc: Doc, server: http.Server): WebSocketServer {
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({
+    server,
+    path: '/ws',
+    // Same CSRF guard as the /api/* POSTs: refuse the upgrade if the browser
+    // sent an Origin that isn't local (a plain WS client / curl / the
+    // Electron app's own page sends none, and is allowed through).
+    verifyClient: (info, callback) => {
+      if (isAllowedOrigin(info.origin)) callback(true);
+      else callback(false, 403, 'cross-origin request rejected');
+    },
+  });
   const clients = new Set<WebSocket>();
 
+  // `file` is the board file's name (e.g. "blinky.flamingo"), which the UI
+  // shows as the browser tab title. Read per message: new_board/open_board
+  // switch files.
+  const fileName = (): string | undefined => (doc.filePath ? basename(doc.filePath) : undefined);
+
   const onChange = (board: unknown): void => {
-    const msg = JSON.stringify({ type: 'board', board });
+    const msg = JSON.stringify({ type: 'board', board, file: fileName() });
     for (const ws of clients) {
       if (ws.readyState === WebSocket.OPEN) ws.send(msg);
     }
@@ -853,7 +861,7 @@ function attachWebSocket(doc: Doc, server: http.Server): WebSocketServer {
 
   wss.on('connection', (ws: WebSocket) => {
     clients.add(ws);
-    ws.send(JSON.stringify({ type: 'board', board: doc.board }));
+    ws.send(JSON.stringify({ type: 'board', board: doc.board, file: fileName() }));
 
     ws.on('message', (data: Buffer | ArrayBuffer | Buffer[]) => {
       let msg: unknown;
@@ -914,7 +922,8 @@ export interface StartServerOptions {
 }
 
 /**
- * Start the Flamingo HTTP + WebSocket server for the given Doc.
+ * Start the Flamingo HTTP + WebSocket server for the given Doc, reachable
+ * from this machine only (see listen.ts).
  * Pass port 0 to bind an ephemeral port (tests must do this).
  */
 export function startServer(
@@ -925,36 +934,38 @@ export function startServer(
   const ctx: McpContext = {
     doc,
     projectDir: opts.projectDir ?? process.cwd(),
-    partsApi: opts.partsApi ?? { fetchPart, searchParts, fetchStock: fetchJlcStock },
+    partsApi: opts.partsApi ?? { fetchPart, searchParts, fetchStock: fetchJlcStock, fetchSymbol },
     route: opts.routeRunner ?? defaultRouteRunner,
   };
   const uiDistDir = opts.uiDistDir ?? UI_DIST;
   const server = http.createServer(makeRequestListener(ctx, uiDistDir));
-  const wss = attachWebSocket(doc, server);
-  // ws re-emits the http server's errors on the WebSocketServer; a listen error
-  // (e.g. EADDRINUSE, which the CLI retries on the next port) is already
-  // surfaced through the rejection below, so don't let it crash the process.
-  wss.on('error', () => {});
 
-  return new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(port, () => {
-      server.removeListener('error', reject);
-      const addr = server.address();
-      const actualPort = typeof addr === 'object' && addr !== null ? addr.port : port;
-      resolve({
-        server,
-        port: actualPort,
-        close: async () => {
-          await new Promise<void>((res, rej) => {
-            for (const client of wss.clients) client.terminate();
-            wss.close(() => {
-              server.close((err) => (err ? rej(err) : res()));
-            });
+  // Loopback only: the API has no login, so it must not answer the network.
+  return listenLocal(server, port).then((listener) => {
+    // Attach only after listen succeeds. ws forwards the http server's
+    // 'error' to the WebSocketServer, where — with no listener — Node
+    // throws "unhandled 'error' event" *inside* the emit, so a listen
+    // failure (EADDRINUSE) would crash uncaught before the rejection ever ran.
+    // Late attach also keeps a failed listen from leaking doc listeners.
+    const wss = attachWebSocket(doc, server);
+    return {
+      server,
+      port: listener.port,
+      close: async () => {
+        listener.stop();
+        await new Promise<void>((res, rej) => {
+          for (const client of wss.clients) client.terminate();
+          wss.close(() => {
+            server.close((err) => (err ? rej(err) : res()));
+            // close() only stops the listener and then waits: a browser's
+            // idle keep-alive sockets or an attached MCP client's long-lived
+            // stream would keep it pending forever (a quitting desktop app
+            // turns into a zombie process). Destroy whatever remains.
+            server.closeAllConnections();
           });
-          await doc.close();
-        },
-      });
-    });
+        });
+        await doc.close();
+      },
+    };
   });
 }

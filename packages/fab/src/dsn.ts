@@ -91,6 +91,17 @@ function pinRefTok(ref: string): string {
   return `${q(refdes)}-${q(pad)}`;
 }
 
+/** Unsigned shoelace area of a polygon, mm². */
+function polygonArea(poly: Point[]): number {
+  let a = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const p = poly[i];
+    const q = poly[(i + 1) % poly.length];
+    a += p.x * q.y - q.x * p.y;
+  }
+  return Math.abs(a) / 2;
+}
+
 // ---------------------------------------------------------------------------
 // Stable hashing (for polygon padstack names)
 // ---------------------------------------------------------------------------
@@ -372,10 +383,35 @@ export function exportDSN(b: Board, opts: ExportDSNOptions = {}): string {
   out.push('  (resolution um 1)');
   out.push('  (unit um)');
 
+  // Inner plane layers: an inner layer whose zones all belong to one net, or
+  // where one net's zones cover more than half the board (a plane with small split
+  // islands, e.g. a GND patch under an RF feed). They're exported as Specctra
+  // power layers, every zone on them as a (split) plane, so the router drops
+  // vias into them but never routes tracks on them. Outer layers stay signal
+  // even with a pour.
+  const boardArea = b.outline.length > 0 ? polygonArea(outlineToPolygon(b.outline)) : Infinity;
+  const planeLayers = new Set<LayerId>();
+  for (const layer of L) {
+    if (layer === 'F.Cu' || layer === 'B.Cu') continue;
+    const zones = b.zones.filter((z) => z.layer === layer);
+    if (zones.length === 0) continue;
+    const areaByNet = new Map<string, number>();
+    for (const z of zones) areaByNet.set(z.net, (areaByNet.get(z.net) ?? 0) + polygonArea(z.polygon));
+    if (areaByNet.size === 1 || Math.max(...areaByNet.values()) > 0.5 * boardArea) planeLayers.add(layer);
+  }
+
   // structure
   out.push('  (structure');
-  for (const layer of L) out.push(`    (layer ${layer} (type signal))`);
+  for (const layer of L) out.push(`    (layer ${layer} (type ${planeLayers.has(layer) ? 'power' : 'signal'}))`);
   out.push(`    (boundary ${boundaryPath(b)})`);
+  // Plane outlines, only for nets in the network (an unknown net name would be
+  // rejected); the layer stays power either way so it's never routed on.
+  const networkNames = new Set(networkNets.map((n) => n.name));
+  for (const z of b.zones) {
+    if (!planeLayers.has(z.layer) || !networkNames.has(z.net)) continue;
+    const coords = z.polygon.map((p) => `${um(p.x)} ${um(p.y)}`).join(' ');
+    out.push(`    (plane ${tok(z.net)} (polygon ${z.layer} 0 ${coords}))`);
+  }
   // copper keepouts (router keepouts). Pour-only keepouts (keepout.pour) are
   // deliberately excluded here: they clip the pour but must not constrain the router.
   for (const k of b.keepouts) {

@@ -35,6 +35,7 @@ import {
   componentLabelPlacement,
   componentLabelHidden,
   componentSilkHidden,
+  showsRefdesLabels,
   fillAllZones,
   bufferPolygon,
   isSlot,
@@ -429,7 +430,7 @@ function buildSilk(b: Board, side: 'F' | 'B'): string {
     }
     // refdes label (upright, adjacent to the component body, pad-avoiding —
     // anchor shared with the SVG/canvas renderers and DRC)
-    if (componentLabelHidden(comp)) continue;
+    if (componentLabelHidden(comp) || !showsRefdesLabels(b)) continue;
     const lp = componentLabelPlacement(b, comp);
     strokes(strokeText(comp.refdes, lp.at, lp.height, lp.rotation, mirror), 0.15);
   }

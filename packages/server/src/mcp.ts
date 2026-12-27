@@ -1022,6 +1022,21 @@ export function createMcpServer(ctx: McpContext): McpServer {
   );
 
   server.registerTool(
+    'set_silk_labels',
+    {
+      description:
+        'Turn the component reference-designator labels (R12, C25…) on the silkscreen on or off for the whole board. Off is for boards too dense for labels: they are left out of the Gerber legend, renders, STEP and the silk-over-pad check, while the BOM and pick-and-place files still list every refdes. Footprint outline silk is unaffected. Default: on.',
+      inputSchema: {
+        show: z.boolean().describe('true prints the labels (the default), false leaves them off'),
+      },
+    },
+    ({ show }) => {
+      const op: Op = { op: 'setSilkRefdes', show };
+      return applyAndReport(ctx, op, () => `Component labels on the silkscreen: ${show ? 'on' : 'off'}`);
+    },
+  );
+
+  server.registerTool(
     'add_keepout',
     {
       description: 'Add a keepout area blocking copper and/or vias.',

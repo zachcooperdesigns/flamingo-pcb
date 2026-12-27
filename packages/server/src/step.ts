@@ -36,6 +36,7 @@ import {
   componentLabelPlacement,
   componentLabelHidden,
   componentSilkHidden,
+  showsRefdesLabels,
   componentTransformPoints,
   componentTransformRotation,
   fillAllZones,
@@ -82,6 +83,9 @@ function onSide(c: ComponentInst, side: ExportSide): boolean {
 let BOARD_T = 1.6;
 
 function componentHeight(c: ComponentInst): number {
+  // A real body height (mm) set on the part wins over the guess from its name.
+  const set = Number((c.fields as Record<string, unknown> | undefined)?.height);
+  if (Number.isFinite(set) && set > 0) return set;
   const r = c.refdes;
   const v = c.fields?.value ?? "";
   const fp = c.footprint.name ?? "";
@@ -930,7 +934,7 @@ function detailSolids(
       }
     }
     // Refdes label, same anchor + stroke width as the Gerber legend.
-    if (componentLabelHidden(c)) continue;
+    if (componentLabelHidden(c) || !showsRefdesLabels(board)) continue;
     const lp = componentLabelPlacement(board, c);
     silkPolys(
       strokeText(c.refdes, lp.at, lp.height, lp.rotation, mirror),

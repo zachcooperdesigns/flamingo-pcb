@@ -21,7 +21,7 @@ import {
   capsulePolygon,
 } from './geometry.js';
 import { copperLayersOf, padCopperLayers } from './layers.js';
-import { componentLabelHidden, componentLabelPlacement, componentSilkHidden } from './labels.js';
+import { componentLabelHidden, componentLabelPlacement, componentSilkHidden, showsRefdesLabels } from './labels.js';
 import { allSilkFills, allSilkLines, allSilkTexts } from './silkgroup.js';
 import { DEFAULT_SILK_TO_PAD, silkClearanceUnion } from './silkclip.js';
 import { RULESETS } from './drc/rules.js';
@@ -397,7 +397,7 @@ export function renderSVG(b: Board, opts: RenderOpts = {}): string {
       }
       // refdes label: always rendered, adjacent to the component body
       // (below/right/left/above, pad-avoiding) per componentLabelPlacement.
-      if (componentLabelHidden(c)) continue;
+      if (componentLabelHidden(c) || !showsRefdesLabels(b)) continue;
       const lp = componentLabelPlacement(b, c);
       const at = svg(lp.at);
       parts.push(

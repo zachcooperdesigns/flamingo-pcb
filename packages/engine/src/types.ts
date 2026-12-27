@@ -331,4 +331,10 @@ export interface Board {
   silkGroups?: SilkGroup[];
   dimensions: Dimension[];
   rules: 'jlcpcb-2l' | 'jlcpcb-4l' | 'jlcpcb-4l-adv' | 'jlcpcb-6l';
+  /**
+   * Print each component's reference designator (R12, C25…) on the silkscreen.
+   * Absent or true: printed (the default). false: left off: for boards too dense
+   * for labels; the BOM and pick-and-place files still carry every refdes.
+   */
+  silkRefdes?: boolean;
 }

@@ -95,6 +95,7 @@ const TOOL_NAMES = [
   'set_board_outline',
   'set_board_thickness',
   'set_board_mask',
+  'set_silk_labels',
   'add_keepout',
   'add_zone',
   'add_mounting_hole',
@@ -158,7 +159,7 @@ describe('MCP endpoint', () => {
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
     expect(names).toEqual([...TOOL_NAMES].sort());
-    expect(tools).toHaveLength(47);
+    expect(tools).toHaveLength(48);
   });
 
   it('place_component (mocked part) then get_board_state reflects it', async () => {

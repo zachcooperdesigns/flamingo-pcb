@@ -25,7 +25,7 @@
  */
 import type { Board, ComponentInst, Point, SilkItem, SilkLine, SilkText } from '../../types.js';
 import { add, componentTransformPoints, pointInPolygon, polyIntersects, rotate } from '../../geometry.js';
-import { componentLabelHidden, componentLabelRect, componentSilkHidden } from '../../labels.js';
+import { componentLabelHidden, componentLabelRect, componentSilkHidden, showsRefdesLabels } from '../../labels.js';
 import { allSilkFills, allSilkLines, allSilkTexts, fillShapes } from '../../silkgroup.js';
 import { circlePolygon } from '../util.js';
 import { bufferPolygon } from '../../zonefill.js';
@@ -79,7 +79,7 @@ function footprintSilkShapes(b: Board, c: ComponentInst): SilkShape[] {
   // Auto-generated refdes label: its world-space box comes from the shared
   // board-aware placement helper (labels.ts), so DRC checks the label exactly
   // where the renderers and the Gerber legend draw it.
-  if (!componentLabelHidden(c)) shapes.push({ poly: componentLabelRect(b, c), side, ref: c.refdes, text: true });
+  if (!componentLabelHidden(c) && showsRefdesLabels(b)) shapes.push({ poly: componentLabelRect(b, c), side, ref: c.refdes, text: true });
   return shapes;
 }
 

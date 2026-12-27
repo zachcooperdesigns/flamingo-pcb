@@ -44,6 +44,7 @@ import {
   componentLabelPlacement,
   componentLabelHidden,
   componentSilkHidden,
+  showsRefdesLabels,
   labelFontMm,
   padLabelLayout,
   netIslands,
@@ -760,7 +761,7 @@ export function draw(board: Board, state: AppState, ctx: CanvasRenderingContext2
         // refdes label: adjacent to the component body (below/right/left/
         // above, pad-avoiding) — anchor from the shared engine helper. Mirrors
         // with its side just like footprint silk text.
-        if (componentLabelHidden(c)) continue;
+        if (componentLabelHidden(c) || !showsRefdesLabels(board)) continue;
         drawSilkText(ctx, view, componentLabelPlacement(board, c).at, 0, c.refdes, REFDES_HEIGHT_MM, color, c.side === 'bottom');
       }
       const silkLayer = side === 'top' ? 'F.Silk' : 'B.Silk';

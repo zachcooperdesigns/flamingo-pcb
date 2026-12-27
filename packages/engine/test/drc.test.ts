@@ -418,6 +418,24 @@ describe('runDRC', () => {
     expect(violations.some((v) => v.items.includes('R1') && v.items.includes('U8.1'))).toBe(true);
   });
 
+  it('silk-over-pad: with labels off (silkRefdes: false), a blocked label is not checked, but footprint silk text still is', () => {
+    const b = base();
+    b.silkRefdes = false;
+    b.components.push(makeComponent('R1', { x: 0, y: 0 }, [smdPad('1', 'top', { x: 0, y: 0 })]));
+    b.components.push(
+      makeComponent('U8', { x: 0, y: 0 }, [smdPad('1', 'top', { x: 0, y: 0 }, { w: 12, h: 12 })]),
+    );
+    expect(violationsOf(b, 'silk-over-pad').some((v) => v.items.includes('R1'))).toBe(false);
+
+    // Footprint silk is unaffected by the setting. Only text is reported:
+    // lines and outlines are clipped back from pads at output instead.
+    const silk: SilkItem[] = [{ kind: 'text', at: { x: 0, y: 20 }, text: 'X', height: 0.8, rotation: 0 }];
+    b.components.push(
+      makeComponent('R3', { x: 0, y: 0 }, [smdPad('1', 'top', { x: 0, y: 20 })], { footprintOverrides: { silk } }),
+    );
+    expect(violationsOf(b, 'silk-over-pad').some((v) => v.items.includes('R3'))).toBe(true);
+  });
+
   it('unconnected-net: net with two unbridged pads violates', () => {
     const b = base();
     b.components.push(makeComponent('R1', { x: 0, y: 0 }, [smdPad('1', 'top', { x: 0, y: 0 })]));

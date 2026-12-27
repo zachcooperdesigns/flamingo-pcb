@@ -247,6 +247,18 @@ describe('applyOp', () => {
     });
   });
 
+  describe('setSilkRefdes', () => {
+    it('stores false when turned off and removes the field when turned back on', () => {
+      const off = applyOp(baseBoard(), { op: 'setSilkRefdes', show: false });
+      expect(off.ok).toBe(true);
+      if (!off.ok) return;
+      expect(off.board.silkRefdes).toBe(false);
+      const on = applyOp(off.board, { op: 'setSilkRefdes', show: true });
+      expect(on.ok).toBe(true);
+      if (on.ok) expect('silkRefdes' in on.board).toBe(false);
+    });
+  });
+
   describe('addKeepout', () => {
     it('adds a keepout with a generated id', () => {
       const board = baseBoard();

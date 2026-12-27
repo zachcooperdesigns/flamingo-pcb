@@ -9,9 +9,11 @@ board. See `README.md` for the human-facing overview and
 
 ```bash
 npm install && npm run build
-node packages/server/dist/cli.js serve board.flamingo   # prints "Flamingo v0.1.0 serving …"
+node packages/server/dist/cli.js serve board.flamingo   # prints "Flamingo v0.2.0 serving …"
 ```
 
+- Listens on loopback only (`127.0.0.1` and `::1`; `packages/server/src/listen.ts`):
+  the API has no login, so it must never be bound to every interface.
 - Serves the live UI at `http://flamingopcb.localhost:4242`, streams board changes over
   `/ws`, and exposes the MCP endpoint at `/mcp`.
 - `.mcp.json` (repo root) wires the `flamingo` MCP server to `/mcp` — its **34

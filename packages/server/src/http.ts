@@ -15,6 +15,7 @@ import type { Model3d } from '@flamingo/parts';
 import { extractModel3d, fetchJlcStock, fetchPart, readCache, searchParts } from '@flamingo/parts';
 import { runAutorouteBroadcast } from './autoroute.js';
 import { Doc } from './document.js';
+import { listenLocal } from './listen.js';
 import type { McpContext, PartsApi } from './mcp.js';
 import { createMcpServer, resolveFabOutDir } from './mcp.js';
 import type { RouteRunner } from './route.js';
@@ -914,7 +915,8 @@ export interface StartServerOptions {
 }
 
 /**
- * Start the Flamingo HTTP + WebSocket server for the given Doc.
+ * Start the Flamingo HTTP + WebSocket server for the given Doc, reachable
+ * from this machine only (see listen.ts).
  * Pass port 0 to bind an ephemeral port (tests must do this).
  */
 export function startServer(
@@ -936,25 +938,19 @@ export function startServer(
   // surfaced through the rejection below, so don't let it crash the process.
   wss.on('error', () => {});
 
-  return new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(port, () => {
-      server.removeListener('error', reject);
-      const addr = server.address();
-      const actualPort = typeof addr === 'object' && addr !== null ? addr.port : port;
-      resolve({
-        server,
-        port: actualPort,
-        close: async () => {
-          await new Promise<void>((res, rej) => {
-            for (const client of wss.clients) client.terminate();
-            wss.close(() => {
-              server.close((err) => (err ? rej(err) : res()));
-            });
-          });
-          await doc.close();
-        },
+  // Loopback only: the API has no login, so it must not answer the network.
+  return listenLocal(server, port).then((listener) => ({
+    server,
+    port: listener.port,
+    close: async () => {
+      listener.stop();
+      await new Promise<void>((res, rej) => {
+        for (const client of wss.clients) client.terminate();
+        wss.close(() => {
+          server.close((err) => (err ? rej(err) : res()));
+        });
       });
-    });
-  });
+      await doc.close();
+    },
+  }));
 }
